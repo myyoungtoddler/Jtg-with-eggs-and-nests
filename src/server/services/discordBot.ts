@@ -42,6 +42,7 @@ const creationLocks = new Set<string>();
 let discordClient: Client | null = null;
 let discordStarting = false;
 let redeemingLinkCode = false;
+let discordGeneration = 0;
 
 const getPresets = (settings: DiscordSettings): Record<PresetType, Preset> => {
   const saved = settings.discordServerPresets || {};
@@ -430,7 +431,8 @@ export const refreshDiscordCommands = async () => {
   await discordClient.application.commands.set(await buildSlashCommands());
 };
 
-export const refreshDiscordBot = async () => {
+export const refreshDiscordBot = async (restart = false) => {
+  const generation = restart ? ++discordGeneration : discordGeneration;
   const shouldRun = await isDiscordEnabled();
   if (!shouldRun) {
     if (discordClient) {
@@ -439,12 +441,17 @@ export const refreshDiscordBot = async () => {
     }
     return;
   }
+  if (restart && discordClient) {
+    await discordClient.destroy();
+    discordClient = null;
+  }
   if (discordClient || discordStarting) return;
 
   const isDevPanel = (process.env.PANEL_TYPE === "dev" || process.env.PORT === "3000") && !process.env.FORCE_MAIN_PANEL;
   if (isDevPanel) return;
 
   discordStarting = true;
+  const token = process.env.DISCORD_BOT_TOKEN;
   const client = new Client({
     intents: [
       GatewayIntentBits.Guilds,
@@ -470,7 +477,11 @@ export const refreshDiscordBot = async () => {
   client.once(Events.Error, error => console.error("[Discord] Client error:", error));
 
   try {
-    await client.login(process.env.DISCORD_BOT_TOKEN);
+    await client.login(token);
+    if (generation !== discordGeneration) {
+      await client.destroy();
+      if (discordClient === client) discordClient = null;
+    }
   } catch (error) {
     console.error("[Discord] Bot login failed. Check DISCORD_BOT_TOKEN and bot configuration:", error);
     await client.destroy();
@@ -478,4 +489,5 @@ export const refreshDiscordBot = async () => {
   } finally {
     discordStarting = false;
   }
+  if (generation !== discordGeneration) await refreshDiscordBot();
 };

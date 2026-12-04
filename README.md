@@ -34,7 +34,7 @@ Users can run `/link` or `!link` in a Discord server to receive private linking 
 
 For `!screate`, use a Minecraft egg ID such as `paper` or `spigot`, or use `nodejs` or `python`.
 
-Free-server RAM, disk allocation, and CPU presets are editable under **Admin Settings → Discord Bot**. Docker enforces RAM and CPU limits; disk is currently an allocation value and is not a physical quota.
+The bot token can be changed under **Admin Settings → Discord Bot**; it is validated with Discord before replacing the locally stored token and reconnecting the bot. Free-server RAM, disk allocation, and CPU presets are editable in the same section. Docker enforces RAM and CPU limits; disk is currently an allocation value and is not a physical quota.
 
 ---
 

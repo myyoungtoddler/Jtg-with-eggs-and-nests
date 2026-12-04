@@ -1,4 +1,8 @@
 import express from "express";
+import axios from "axios";
+import fs from "fs-extra";
+import path from "path";
+import crypto from "crypto";
 import { getVersions } from "../services/docker.js";
 import { requireAuth } from "../middleware/auth.js";
 import os from "os";
@@ -341,12 +345,60 @@ router.get("/discord-bot", async (req, res) => {
   });
 });
 
+const saveDiscordBotToken = async (token: string) => {
+  const envPath = path.join(process.cwd(), ".env");
+  let contents = "";
+  try {
+    contents = await fs.readFile(envPath, "utf8");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+  }
+
+  const newline = contents.includes("\r\n") ? "\r\n" : "\n";
+  const hadTrailingNewline = contents.endsWith("\n");
+  const lines = contents.split(/\r?\n/).filter(line => !/^DISCORD_BOT_TOKEN\s*=/.test(line));
+  if (lines.at(-1) === "") lines.pop();
+  lines.push(`DISCORD_BOT_TOKEN=${JSON.stringify(token)}`);
+  const updated = lines.join(newline) + (hadTrailingNewline ? newline : "");
+  const tempPath = `${envPath}.${process.pid}.${crypto.randomUUID()}.tmp`;
+  await fs.writeFile(tempPath, updated, { encoding: "utf8", mode: 0o600, flag: "wx" });
+  try {
+    await fs.chmod(tempPath, 0o600);
+    await fs.rename(tempPath, envPath);
+  } catch (error) {
+    await fs.remove(tempPath);
+    throw error;
+  }
+};
+
 router.put("/discord-bot", async (req, res) => {
   const user = (req as any).user;
   if (user.role !== "admin" && user.role !== "owner") return res.status(403).json({ error: "Forbidden" });
-  const configured = Boolean(process.env.DISCORD_BOT_TOKEN);
+  const submittedToken = typeof req.body.token === "string" ? req.body.token.trim() : "";
+  if (submittedToken && (submittedToken.length > 512 || /\s/.test(submittedToken))) {
+    return res.status(400).json({ error: "Discord bot token format is invalid." });
+  }
+  if (submittedToken) {
+    try {
+      const { data } = await axios.get("https://discord.com/api/v10/users/@me", {
+        headers: { Authorization: `Bot ${submittedToken}` },
+        timeout: 10000
+      });
+      if (!data?.id || !data?.bot) {
+        return res.status(400).json({ error: "That Discord token does not belong to a bot account." });
+      }
+    } catch (error) {
+      if (axios.isAxiosError(error) && error.response?.status === 401) {
+        return res.status(400).json({ error: "Discord rejected that bot token. Check it and try again." });
+      }
+      console.error("[Discord] Token validation request failed:", axios.isAxiosError(error) ? error.message : error);
+      return res.status(502).json({ error: "Could not validate the token with Discord. Try again later." });
+    }
+  }
+
+  const configured = Boolean(submittedToken || process.env.DISCORD_BOT_TOKEN);
   if (req.body.enabled === true && !configured) {
-    return res.status(400).json({ error: "Set up a valid Discord bot token during panel installation first." });
+    return res.status(400).json({ error: "Enter a valid Discord bot token before enabling the bot." });
   }
 
   const allowedTypes = ["minecraft", "nodejs", "python"];
@@ -368,11 +420,21 @@ router.put("/discord-bot", async (req, res) => {
     normalized[type] = { ram, disk, cpu };
   }
 
+  if (submittedToken) {
+    try {
+      await saveDiscordBotToken(submittedToken);
+    } catch (error) {
+      console.error("[Discord] Could not securely save the bot token:", error);
+      return res.status(500).json({ error: "Could not securely save the Discord bot token." });
+    }
+    process.env.DISCORD_BOT_TOKEN = submittedToken;
+  }
+
   const settings = await readJSON("settings.json") || {};
   settings.discordBotEnabled = Boolean(req.body.enabled) && configured;
   settings.discordServerPresets = normalized;
   await writeJSON("settings.json", settings);
-  await refreshDiscordBot();
+  await refreshDiscordBot(Boolean(submittedToken));
   res.json({ success: true, configured, enabled: settings.discordBotEnabled, presets: normalized });
 });
 

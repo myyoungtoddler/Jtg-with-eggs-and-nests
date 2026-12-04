@@ -20,6 +20,7 @@ const presetLabels: Record<keyof Presets, string> = {
 export default function DiscordBotSettings() {
   const [configured, setConfigured] = useState(false);
   const [enabled, setEnabled] = useState(false);
+  const [token, setToken] = useState("");
   const [presets, setPresets] = useState<Presets>(initialPresets);
   const [isSaving, setIsSaving] = useState(false);
   const [status, setStatus] = useState<{ text: string; error: boolean } | null>(null);
@@ -48,8 +49,11 @@ export default function DiscordBotSettings() {
     setIsSaving(true);
     setStatus(null);
     try {
-      await axios.put("/api/system/discord-bot", { enabled, presets });
-      setStatus({ text: "Discord bot settings saved.", error: false });
+      const { data } = await axios.put("/api/system/discord-bot", { enabled, presets, token });
+      setConfigured(Boolean(data.configured));
+      setEnabled(Boolean(data.enabled));
+      setToken("");
+      setStatus({ text: token ? "Discord bot token updated and bot settings saved." : "Discord bot settings saved.", error: false });
     } catch (error: any) {
       setStatus({ text: error.response?.data?.error || "Could not save Discord bot settings.", error: true });
     } finally {
@@ -68,11 +72,24 @@ export default function DiscordBotSettings() {
 
       {!configured && (
         <p className="rounded-xl border border-amber-500/30 bg-amber-500/10 p-4 text-sm text-amber-300">
-          No bot token is configured. Choose Yes and enter a valid token when installing the Main Panel.
+          No bot token is configured. Enter a valid Discord bot token below to connect the bot.
         </p>
       )}
 
       <form onSubmit={save} className="space-y-5">
+        <label className="block text-sm text-muted-foreground">
+          Discord bot token
+          <input
+            type="password"
+            autoComplete="new-password"
+            value={token}
+            onChange={event => setToken(event.target.value)}
+            placeholder={configured ? "Leave blank to keep the current token" : "Enter Discord bot token"}
+            className="mt-1 w-full rounded-lg border border-border bg-background px-3 py-2 text-foreground"
+          />
+          <span className="mt-1 block text-xs">Tokens are validated with Discord and never shown after saving.</span>
+        </label>
+
         <label className="flex items-center justify-between gap-4 rounded-xl border border-border-subtle bg-muted/50 p-4">
           <span>
             <span className="block font-medium text-foreground">Enable Discord server commands</span>
@@ -81,7 +98,7 @@ export default function DiscordBotSettings() {
           <input
             type="checkbox"
             checked={enabled}
-            disabled={!configured}
+            disabled={!configured && !token.trim()}
             onChange={event => setEnabled(event.target.checked)}
             className="h-5 w-5 accent-theme-600"
           />
