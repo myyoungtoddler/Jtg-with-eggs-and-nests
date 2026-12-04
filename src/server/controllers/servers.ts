@@ -554,8 +554,8 @@ export const deleteServer = async (req: Request, res: Response) => {
       return res.status(404).json({ error: "Server not found" });
     }
 
-    if (user.role !== "admin" && user.role !== "owner") {
-      return res.status(403).json({ error: "Only admins can delete servers" });
+    if (user.role !== "admin" && user.role !== "owner" && server.owner !== user.id) {
+      return res.status(403).json({ error: "You can only delete servers you own" });
     }
 
     if (server.containerId) {

@@ -36,6 +36,8 @@ For `!screate`, use a Minecraft egg ID such as `paper` or `spigot`, or use `node
 
 After a free server is created or an administrator creates one for a linked user, the bot DMs that user the server name and ID. The user must allow DMs from the bot; failed notifications are recorded in the Discord bot logs.
 
+Linked users can run `/manage` or `!manage` to get DM controls for their servers. If they own multiple servers, they choose one from the bot's DM menu, then use buttons to start, restart, stop, or view a live console. Send `!stop` in the bot DM to stop live console updates. Use `/delete-server <id>` or `!delete-server <id>` to request deletion; confirm it in DMs. Users can delete their own servers, while linked admins can delete any server. Linked admins can use `!id @user` (or a Discord user ID) to DM themselves the server IDs for that linked user.
+
 The bot token can be changed under **Admin Settings → Discord Bot**; it is validated with Discord before replacing the locally stored token. The Main Panel reads the protected token file from shared `.data` storage and connects or reconnects the bot. Recent connection, validation, and command errors appear in the same settings section, with the full bounded log stored in `.data/discord-bot.log`. Free-server RAM, disk allocation, and CPU presets are editable in the same section. Docker enforces RAM and CPU limits; disk is currently an allocation value and is not a physical quota.
 
 ---

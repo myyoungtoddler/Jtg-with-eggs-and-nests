@@ -4,18 +4,25 @@ import fs from "fs-extra";
 import path from "path";
 import {
   Client,
+  ActionRowBuilder,
+  ButtonBuilder,
+  ButtonStyle,
   Events,
   GatewayIntentBits,
   Partials,
   SlashCommandBuilder,
+  StringSelectMenuBuilder,
   type ChatInputCommandInteraction,
+  type ButtonInteraction,
   type Message,
+  type StringSelectMenuInteraction,
   type SlashCommandOptionsOnlyBuilder,
   type User
 } from "discord.js";
 import jwt from "jsonwebtoken";
 import { readJSON, writeJSON } from "./db.js";
 import { getEggNests } from "./eggCatalog.js";
+import { panelEvents } from "../events.js";
 
 type PresetType = "minecraft" | "nodejs" | "python";
 type ServerChoice = {
@@ -48,6 +55,14 @@ let discordGeneration = 0;
 let activeDiscordToken = "";
 let connectingDiscordToken = "";
 let discordMonitor: NodeJS.Timeout | null = null;
+const liveConsoles = new Map<string, {
+  serverId: string;
+  message: Message;
+  output: string;
+  pending: string;
+  interval: NodeJS.Timeout;
+  listener: (serverId: string, text: string) => void;
+}>();
 const discordTokenPath = path.join(process.cwd(), ".data", "discord-bot-token");
 const discordLogPath = path.join(process.cwd(), ".data", "discord-bot.log");
 let discordLogQueue = Promise.resolve();
@@ -188,6 +203,164 @@ export const isDiscordTokenConfigured = async () => Boolean(await getDiscordToke
 const getLinkedPanelUser = async (discordId: string) => {
   const users = await readJSON("users.json") || [];
   return users.find((user: any) => user.discordId === discordId) || null;
+};
+
+const getOwnedServers = async (panelUserId: string) => {
+  const servers = await readJSON("servers.json") || [];
+  return servers.filter((server: any) => server.owner === panelUserId);
+};
+
+const requestAsPanelUser = async (panelUser: any, method: "POST" | "DELETE", endpoint: string) => {
+  const token = jwt.sign(
+    { id: panelUser.id, role: panelUser.role, passwordVersion: panelUser.passwordVersion || 0 },
+    JWT_SECRET,
+    { expiresIn: "60s" }
+  );
+  const { data } = await axios.request({
+    method,
+    url: `http://127.0.0.1:${PORT}/api/servers/${endpoint.split("/").map(encodeURIComponent).join("/")}`,
+    headers: { Authorization: `Bearer ${token}` },
+    timeout: 0
+  });
+  return data;
+};
+
+const getOwnedServer = async (discordId: string, serverId: string) => {
+  const panelUser = await getLinkedPanelUser(discordId);
+  if (!panelUser) throw new Error("Link your panel account first with /link.");
+  const servers = await getOwnedServers(panelUser.id);
+  const server = servers.find((item: any) => item.id === serverId);
+  if (!server) throw new Error("That server was not found on your linked panel account.");
+  return { panelUser, server };
+};
+
+const stopLiveConsole = async (discordId: string, notify = true) => {
+  const session = liveConsoles.get(discordId);
+  if (!session) return false;
+  clearInterval(session.interval);
+  panelEvents.off("log", session.listener);
+  liveConsoles.delete(discordId);
+  if (notify) {
+    try {
+      await session.message.edit(`Live console for **${session.serverId}** stopped.`);
+    } catch (error) {
+      await recordDiscordBotLog("WARN", `Could not update stopped console DM for ${discordId}: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+  return true;
+};
+
+const showManageServer = async (discordUser: User, server: any) => {
+  const serverName = String(server.name || "Unnamed server").slice(0, 100);
+  const row = new ActionRowBuilder<ButtonBuilder>().addComponents(
+    new ButtonBuilder().setCustomId(`manage:start:${server.id}`).setLabel("Start").setStyle(ButtonStyle.Success),
+    new ButtonBuilder().setCustomId(`manage:restart:${server.id}`).setLabel("Restart").setStyle(ButtonStyle.Primary),
+    new ButtonBuilder().setCustomId(`manage:stop:${server.id}`).setLabel("Stop").setStyle(ButtonStyle.Danger),
+    new ButtonBuilder().setCustomId(`manage:console:${server.id}`).setLabel("Live console").setStyle(ButtonStyle.Secondary)
+  );
+  await discordUser.send({
+    content: `Manage **${serverName}**\nID: \`${server.id}\`\nStatus: **${server.status || "unknown"}**`,
+    components: [row]
+  });
+};
+
+const startManageFlow = async (discordUser: User) => {
+  const panelUser = await getLinkedPanelUser(discordUser.id);
+  if (!panelUser) throw new Error("Link your panel account first with /link.");
+  const servers = await getOwnedServers(panelUser.id);
+  if (servers.length === 0) throw new Error("You do not own any servers to manage.");
+  if (servers.length === 1) {
+    await showManageServer(discordUser, servers[0]);
+    return 1;
+  }
+
+  const visibleServers = servers.slice(0, 25);
+  const select = new StringSelectMenuBuilder()
+    .setCustomId("manage:select")
+    .setPlaceholder("Choose which server to manage")
+    .addOptions(visibleServers.map((server: any) => ({
+      label: String(server.name || "Unnamed server").slice(0, 100),
+      description: `ID: ${server.id}`.slice(0, 100),
+      value: String(server.id)
+    })));
+  await discordUser.send({
+    content: `You have ${servers.length} servers. Which one do you want to manage?${servers.length > 25 ? " Showing the first 25." : ""}`,
+    components: [new ActionRowBuilder<StringSelectMenuBuilder>().addComponents(select)]
+  });
+  return servers.length;
+};
+
+const requestServerDeletion = async (discordUser: User, serverId: string) => {
+  if (!serverId || serverId.length > 100) throw new Error("Provide a valid server ID.");
+  const panelUser = await getLinkedPanelUser(discordUser.id);
+  if (!panelUser) throw new Error("Link your panel account first with /link.");
+  const servers = await readJSON("servers.json") || [];
+  const server = servers.find((item: any) => item.id === serverId);
+  if (!server) throw new Error("Server not found.");
+  if (panelUser.role !== "admin" && panelUser.role !== "owner" && server.owner !== panelUser.id) {
+    throw new Error("You can only delete servers you own.");
+  }
+
+  const row = new ActionRowBuilder<ButtonBuilder>().addComponents(
+    new ButtonBuilder().setCustomId(`delete:confirm:${server.id}`).setLabel("Confirm delete").setStyle(ButtonStyle.Danger),
+    new ButtonBuilder().setCustomId(`delete:cancel:${server.id}`).setLabel("Cancel").setStyle(ButtonStyle.Secondary)
+  );
+  await discordUser.send({
+    content: `Permanently delete **${server.name}** (\`${server.id}\`) and its files? This cannot be undone.`,
+    components: [row]
+  });
+};
+
+const listUserServerIds = async (actorDiscordId: string, targetDiscordId: string) => {
+  const actor = await getLinkedPanelUser(actorDiscordId);
+  if (!actor || (actor.role !== "admin" && actor.role !== "owner")) {
+    throw new Error("Only linked panel administrators can look up another user's server IDs.");
+  }
+  const target = await getLinkedPanelUser(targetDiscordId);
+  if (!target) throw new Error("That Discord member has not linked a panel account.");
+  const servers = await getOwnedServers(target.id);
+  if (!servers.length) return "That user has no servers.";
+  return servers.slice(0, 20).map((server: any) =>
+    `**${server.name}** — \`${server.id}\` (${server.status || "unknown"})`
+  ).join("\n");
+};
+
+const startLiveConsole = async (discordUser: User, serverId: string) => {
+  const { server } = await getOwnedServer(discordUser.id, serverId);
+  const serverName = String(server.name || "Unnamed server").slice(0, 100);
+  await stopLiveConsole(discordUser.id, false);
+  const message = await discordUser.send(
+    `Live console for **${serverName}** (\`${server.id}\`).\n` +
+    "Updates appear here; send `!stop` to stop the live console."
+  );
+  const session = {
+    serverId,
+    message,
+    output: "",
+    pending: "",
+    interval: undefined as unknown as NodeJS.Timeout,
+    listener: (_serverId: string, text: string) => {}
+  };
+  session.listener = (loggedServerId, text) => {
+    if (loggedServerId !== serverId) return;
+    session.pending += String(text).replace(/\x1b\[[0-9;]*m/g, "").replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/g, "");
+    if (session.pending.length > 5000) session.pending = session.pending.slice(-5000);
+  };
+  session.interval = setInterval(() => {
+    if (!session.pending) return;
+    session.output = `${session.output}${session.pending}`.slice(-1450);
+    session.pending = "";
+    void message.edit(
+      `Live console for **${serverName}** (\`${server.id}\`)\n` +
+      "```text\n" + session.output + "\n```\n" +
+      "Send `!stop` to stop updates."
+    ).catch(error => {
+      void recordDiscordBotLog("WARN", `Could not update live console DM for ${discordUser.id}: ${error instanceof Error ? error.message : String(error)}`);
+      void stopLiveConsole(discordUser.id, false);
+    });
+  }, 2000);
+  panelEvents.on("log", session.listener);
+  liveConsoles.set(discordUser.id, session);
 };
 
 const LINK_INSTRUCTIONS =
@@ -400,7 +573,60 @@ const replyWithError = async (interaction: ChatInputCommandInteraction, error: u
   if (interaction.deferred || interaction.replied) {
     await interaction.editReply(message);
   } else {
-    await interaction.reply({ content: message, ephemeral: true });
+    await interaction.reply({ content: message, ephemeral: interaction.inGuild() });
+  }
+};
+
+const handleComponentInteraction = async (interaction: ButtonInteraction | StringSelectMenuInteraction) => {
+  const [scope, action, serverId] = interaction.customId.split(":");
+  await interaction.deferUpdate();
+
+  try {
+    if (interaction.isStringSelectMenu() && scope === "manage" && action === "select") {
+      const { server } = await getOwnedServer(interaction.user.id, interaction.values[0]);
+      await showManageServer(interaction.user, server);
+      return;
+    }
+
+    if (!interaction.isButton() || !serverId) return;
+
+    if (scope === "delete") {
+      if (action === "cancel") {
+        await interaction.message.edit({ content: `Deletion cancelled for server \`${serverId}\`.`, components: [] });
+        return;
+      }
+      if (action === "confirm") {
+        const panelUser = await getLinkedPanelUser(interaction.user.id);
+        if (!panelUser) throw new Error("Link your panel account first with /link.");
+        await requestAsPanelUser(panelUser, "DELETE", serverId);
+        for (const [discordId, session] of liveConsoles) {
+          if (session.serverId === serverId) await stopLiveConsole(discordId, false);
+        }
+        await interaction.message.edit({ content: `Server \`${serverId}\` and its files were deleted.`, components: [] });
+        return;
+      }
+    }
+
+    if (scope === "manage" && ["start", "restart", "stop", "console"].includes(action)) {
+      const { panelUser, server } = await getOwnedServer(interaction.user.id, serverId);
+      if (action === "console") {
+        await startLiveConsole(interaction.user, server.id);
+        return;
+      }
+      const result = await requestAsPanelUser(panelUser, "POST", `${server.id}/${action}`);
+      if (action === "stop") await stopLiveConsole(interaction.user.id, false);
+      const status = result?.message || `Server ${action} request completed.`;
+      await interaction.user.send(`**${server.name}**: ${status}`);
+      return;
+    }
+  } catch (error) {
+    const message = error instanceof Error ? error.message : "The request failed.";
+    await recordDiscordBotLog("WARN", `Discord component action failed for ${interaction.user.id}: ${message}`);
+    try {
+      await interaction.user.send(`Could not complete that action: ${message}`);
+    } catch (sendError) {
+      await recordDiscordBotLog("WARN", `Could not DM component error to ${interaction.user.id}: ${sendError instanceof Error ? sendError.message : String(sendError)}`);
+    }
   }
 };
 
@@ -423,6 +649,27 @@ const handleInteraction = async (interaction: ChatInputCommandInteraction) => {
           content: "I could not DM you. Enable direct messages from server members, then run /link again.",
           ephemeral: true
         });
+      }
+      return;
+    }
+
+    if (interaction.commandName === "manage") {
+      const count = await startManageFlow(interaction.user);
+      if (interaction.inGuild()) {
+        await interaction.reply({ content: `I sent your ${count === 1 ? "server controls" : "server list"} to your DMs.`, ephemeral: true });
+      } else {
+        await interaction.reply({ content: "Your server controls were sent above." });
+      }
+      return;
+    }
+
+    if (interaction.commandName === "delete-server") {
+      const serverId = interaction.options.getString("id", true);
+      await requestServerDeletion(interaction.user, serverId);
+      if (interaction.inGuild()) {
+        await interaction.reply({ content: "I sent a deletion confirmation to your DMs.", ephemeral: true });
+      } else {
+        await interaction.reply({ content: "I sent a deletion confirmation above." });
       }
       return;
     }
@@ -479,6 +726,32 @@ const handleMessage = async (message: Message) => {
       } catch (error) {
         await message.reply(error instanceof Error ? error.message : "The request failed.");
       }
+    } else if (command === "!stop") {
+      const stopped = await stopLiveConsole(message.author.id);
+      if (!stopped) await message.reply("You do not have an active live console.");
+    } else if (command === "!manage") {
+      try {
+        const count = await startManageFlow(message.author);
+        await message.reply(count === 1 ? "Your server controls are ready." : "Choose the server you want to manage above.");
+      } catch (error) {
+        await message.reply(error instanceof Error ? error.message : "The request failed.");
+      }
+    } else if (command === "!delete-server") {
+      try {
+        if (!args[0]) throw new Error("Usage: !delete-server <server-id>");
+        await requestServerDeletion(message.author, args[0]);
+        await message.reply("Confirm or cancel the deletion using the buttons above.");
+      } catch (error) {
+        await message.reply(error instanceof Error ? error.message : "The request failed.");
+      }
+    } else if (command === "!id") {
+      try {
+        const targetId = args[0]?.match(/^<@!?(\d+)>$/)?.[1] || args[0];
+        if (!targetId) throw new Error("Usage: !id @user");
+        await message.reply(await listUserServerIds(message.author.id, targetId));
+      } catch (error) {
+        await message.reply(error instanceof Error ? error.message : "The request failed.");
+      }
     }
     return;
   }
@@ -506,6 +779,19 @@ const handleMessage = async (message: Message) => {
       const serverChoice = await resolveServerChoice(args[0]);
       const server = await createFreeServer(message.author.id, serverChoice);
       await message.reply(`Your ${serverChoice.name} server **${server.name}** is ready. Server ID: \`${server.id}\`.`);
+    } else if (command === "!manage") {
+      const count = await startManageFlow(message.author);
+      await message.reply(`I sent ${count === 1 ? "your server controls" : "your server list"} to your DMs.`);
+    } else if (command === "!delete-server") {
+      if (!args[0]) throw new Error("Usage: !delete-server <server-id>");
+      await requestServerDeletion(message.author, args[0]);
+      await message.reply("I sent a deletion confirmation to your DMs.");
+    } else if (command === "!id") {
+      const targetId = args[0]?.match(/^<@!?(\d+)>$/)?.[1] || args[0];
+      if (!targetId) throw new Error("Usage: !id @user");
+      const serverList = await listUserServerIds(message.author.id, targetId);
+      await message.author.send(serverList);
+      await message.reply("I sent the server IDs to your DMs.");
     }
   } catch (error) {
     await message.reply(error instanceof Error ? error.message : "The request failed.");
@@ -518,6 +804,13 @@ const buildSlashCommands = async () => {
     new SlashCommandBuilder()
       .setName("link")
       .setDescription("Get private instructions for linking your panel account"),
+    new SlashCommandBuilder()
+      .setName("manage")
+      .setDescription("Get private controls for your linked panel servers"),
+    new SlashCommandBuilder()
+      .setName("delete-server")
+      .setDescription("Delete one of your panel servers")
+      .addStringOption(option => option.setName("id").setDescription("Server ID to delete").setRequired(true)),
     serverTypeOption(new SlashCommandBuilder().setName("free-server").setDescription("Claim your one free server"), choices),
     serverTypeOption(new SlashCommandBuilder()
       .setName("screate")
@@ -539,6 +832,7 @@ export const refreshDiscordBot = async (restart = false): Promise<DiscordBotStat
   const token = await getDiscordToken();
   const shouldRun = await isDiscordEnabled();
   if (!shouldRun) {
+    for (const discordId of liveConsoles.keys()) await stopLiveConsole(discordId, false);
     if (discordClient) {
       await discordClient.destroy();
       discordClient = null;
@@ -549,6 +843,7 @@ export const refreshDiscordBot = async (restart = false): Promise<DiscordBotStat
   if (!restart && discordClient?.isReady() && activeDiscordToken !== token) restart = true;
   const generation = restart ? ++discordGeneration : discordGeneration;
   if (restart && discordClient) {
+    for (const discordId of liveConsoles.keys()) await stopLiveConsole(discordId, false);
     await discordClient.destroy();
     discordClient = null;
   }
@@ -571,6 +866,7 @@ export const refreshDiscordBot = async (restart = false): Promise<DiscordBotStat
   discordClient = client;
   client.on(Events.InteractionCreate, interaction => {
     if (interaction.isChatInputCommand()) void handleInteraction(interaction);
+    else if (interaction.isButton() || interaction.isStringSelectMenu()) void handleComponentInteraction(interaction);
   });
   client.on(Events.MessageCreate, message => void handleMessage(message));
   client.once(Events.ClientReady, async readyClient => {
