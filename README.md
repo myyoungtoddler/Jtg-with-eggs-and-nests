@@ -38,6 +38,8 @@ After a free server is created or an administrator creates one for a linked user
 
 Linked users can run `/manage` or `!manage` to get DM controls for their servers. If they own multiple servers, they choose one from the bot's DM menu, then use buttons to start, restart, stop, or view a live console. Send `!stop` in the bot DM to stop live console updates. Use `/delete-server <id>` or `!delete-server <id>` to request deletion; confirm it in DMs. Users can delete their own servers, while linked admins can delete any server. Linked admins can use `!id @user` (or a Discord user ID) to DM themselves the server IDs for that linked user.
 
+Linked admins can upgrade another linked user's server with `/supgrade member server-id ram disk cpu` or `!supgrade @user <server-id> <new RAM GB> <new disk GB> <new CPU cores>`. The command only increases resources and rebuilds the container with the new RAM/CPU limits; the server will be left stopped and must be started again. Disk is updated as an allocation value, not a physical quota.
+
 The bot token can be changed under **Admin Settings → Discord Bot**; it is validated with Discord before replacing the locally stored token. The Main Panel reads the protected token file from shared `.data` storage and connects or reconnects the bot. Recent connection, validation, and command errors appear in the same settings section, with the full bounded log stored in `.data/discord-bot.log`. Free-server RAM, disk allocation, and CPU presets are editable in the same section. Docker enforces RAM and CPU limits; disk is currently an allocation value and is not a physical quota.
 
 ---

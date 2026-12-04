@@ -2033,26 +2033,64 @@ export const updateResources = async (req: Request, res: Response) => {
   try {
     const { id } = req.params;
     const { ram, cpu, disk } = req.body;
+    const newRam = Number(ram);
+    const newCpu = Number(cpu);
+    const newDisk = Number(disk);
+    if (!Number.isFinite(newRam) || newRam <= 0 ||
+        !Number.isFinite(newCpu) || newCpu <= 0 ||
+        !Number.isFinite(newDisk) || newDisk <= 0) {
+      return res.status(400).json({ error: "RAM, CPU, and disk allocations must be positive numbers." });
+    }
     const servers = await readJSON("servers.json") || [];
     const server = servers.find((s: any) => s.id === id);
     if (!server) return res.status(404).json({ error: "Server not found" });
     if ((req as any).user.role !== "admin" && (req as any).user.role !== "owner") return res.status(403).json({ error: "Unauthorized" });
 
-    server.ram = Number(ram);
-    server.cpu = Number(cpu);
-    server.disk = Number(disk);
-    await writeJSON("servers.json", servers);
+    const previousResources = {
+      ram: server.ram,
+      cpu: server.cpu,
+      disk: server.disk,
+      enforceResourceLimits: server.enforceResourceLimits
+    };
+    server.ram = newRam;
+    server.cpu = newCpu;
+    server.disk = newDisk;
 
-    // Stop container if running
-    if (server.containerId) {
-       try {
-         await stopServerRuntime(server);
-       } catch(e) {}
+    if (server.runtimeType !== "local" && server.containerId) {
+      server.enforceResourceLimits = true;
+      try {
+        await deleteServerRuntime(server);
+        server.containerId = await createServerRuntime(server);
+      } catch (error) {
+        server.ram = previousResources.ram;
+        server.cpu = previousResources.cpu;
+        server.disk = previousResources.disk;
+        server.enforceResourceLimits = previousResources.enforceResourceLimits;
+        server.status = "offline";
+        server.startedAt = null;
+        try {
+          server.containerId = await createServerRuntime(server);
+        } catch (rollbackError) {
+          server.containerId = null;
+          await writeJSON("servers.json", servers);
+          const rollbackMessage = rollbackError instanceof Error ? rollbackError.message : String(rollbackError);
+          return res.status(500).json({
+            error: `Could not apply resource changes, and the previous container could not be restored: ${rollbackMessage}`
+          });
+        }
+        await writeJSON("servers.json", servers);
+        const message = error instanceof Error ? error.message : String(error);
+        return res.status(500).json({ error: `Could not apply resource changes: ${message}` });
+      }
+      server.status = "offline";
+      server.startedAt = null;
     }
 
+    await writeJSON("servers.json", servers);
     res.json(server);
   } catch (error) {
-    res.status(500).json({ error: "Failed to update resources" });
+    const message = error instanceof Error ? error.message : String(error);
+    res.status(500).json({ error: `Failed to update resources: ${message}` });
   }
 };
 

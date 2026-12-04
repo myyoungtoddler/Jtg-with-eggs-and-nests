@@ -228,7 +228,12 @@ const getPanelRequestError = (error: unknown, endpoint: string) => {
   return `Could not reach the panel for ${endpoint}${error.message ? `: ${error.message}` : "."}`;
 };
 
-const requestAsPanelUser = async (panelUser: any, method: "POST" | "DELETE", endpoint: string) => {
+const requestAsPanelUser = async (
+  panelUser: any,
+  method: "POST" | "DELETE" | "PUT",
+  endpoint: string,
+  body?: Record<string, number>
+) => {
   const token = jwt.sign(
     { id: panelUser.id, role: panelUser.role, passwordVersion: panelUser.passwordVersion || 0 },
     JWT_SECRET,
@@ -239,6 +244,7 @@ const requestAsPanelUser = async (panelUser: any, method: "POST" | "DELETE", end
       method,
       url: `http://127.0.0.1:${PORT}/api/servers/${endpoint.split("/").map(encodeURIComponent).join("/")}`,
       headers: { Authorization: `Bearer ${token}` },
+      data: body,
       timeout: 0
     });
     return data;
@@ -347,6 +353,59 @@ const listUserServerIds = async (actorDiscordId: string, targetDiscordId: string
   return servers.slice(0, 20).map((server: any) =>
     `**${server.name}** — \`${server.id}\` (${server.status || "unknown"})`
   ).join("\n");
+};
+
+const upgradeUserServer = async (
+  actorDiscordId: string,
+  targetDiscordId: string,
+  serverId: string,
+  resources: Preset
+) => {
+  const actor = await getLinkedPanelUser(actorDiscordId);
+  if (!actor || (actor.role !== "admin" && actor.role !== "owner")) {
+    throw new Error("Only linked panel administrators can upgrade another user's server.");
+  }
+  const target = await getLinkedPanelUser(targetDiscordId);
+  if (!target) throw new Error("That Discord member has not linked a panel account.");
+  const servers = await getOwnedServers(target.id);
+  const server = servers.find((item: any) => item.id === serverId);
+  if (!server) throw new Error("That server ID does not belong to the selected user.");
+  if (resources.ram < Number(server.ram) ||
+      resources.disk < Number(server.disk) ||
+      Math.round(resources.cpu * 100) < Number(server.cpu)) {
+    throw new Error("An upgrade cannot lower any resource limit. Keep RAM, disk, and CPU at least at their current values.");
+  }
+  if (resources.ram === Number(server.ram) &&
+      resources.disk === Number(server.disk) &&
+      Math.round(resources.cpu * 100) === Number(server.cpu)) {
+    throw new Error("At least one resource must be increased.");
+  }
+
+  const updatedServer = await requestAsPanelUser(actor, "PUT", `${server.id}/resources`, {
+    ram: resources.ram,
+    disk: resources.disk,
+    cpu: Math.round(resources.cpu * 100)
+  });
+  return updatedServer;
+};
+
+const validResources = (resources: Preset) =>
+  Number.isFinite(resources.ram) && resources.ram >= 1 && resources.ram <= 128 &&
+  Number.isFinite(resources.disk) && resources.disk >= 1 && resources.disk <= 2048 &&
+  Number.isFinite(resources.cpu) && resources.cpu >= 0.1 && resources.cpu <= 64;
+
+const readUpgradeArgs = (args: string[]) => {
+  const match = args[0]?.match(/^<@!?(\d+)>$/);
+  const serverId = args[1];
+  const resources = {
+    ram: Number(args[2]),
+    disk: Number(args[3]),
+    cpu: Number(args[4])
+  };
+  if (!match || !serverId || !validResources(resources)) {
+    throw new Error("Usage: !supgrade @user <server-id> <new RAM GB> <new disk GB> <new CPU cores>");
+  }
+  return { targetDiscordId: match[1], serverId, resources };
 };
 
 const startLiveConsole = async (discordUser: User, serverId: string) => {
@@ -563,11 +622,6 @@ const createAdminServer = async (
   return server;
 };
 
-const validResources = (resources: Preset) =>
-  Number.isFinite(resources.ram) && resources.ram >= 1 && resources.ram <= 128 &&
-  Number.isFinite(resources.disk) && resources.disk >= 1 && resources.disk <= 2048 &&
-  Number.isFinite(resources.cpu) && resources.cpu >= 0.1 && resources.cpu <= 64;
-
 const readAdminServerArgs = async (args: string[]) => {
   const match = args[0]?.match(/^<@!?(\d+)>$/);
   const type = args[1];
@@ -698,6 +752,29 @@ const handleInteraction = async (interaction: ChatInputCommandInteraction) => {
       return;
     }
 
+    if (interaction.commandName === "supgrade") {
+      await interaction.deferReply({ ephemeral: true });
+      const target = interaction.options.getUser("member", true);
+      const serverId = interaction.options.getString("server-id", true);
+      const resources = {
+        ram: interaction.options.getNumber("ram", true),
+        disk: interaction.options.getNumber("disk", true),
+        cpu: interaction.options.getNumber("cpu", true)
+      };
+      if (!validResources(resources)) {
+        throw new Error("RAM must be 1-128 GB, disk 1-2048 GB, and CPU 0.1-64 cores.");
+      }
+      const server = await upgradeUserServer(interaction.user.id, target.id, serverId, resources);
+      await interaction.editReply(
+        `Upgraded **${server.name}** for <@${target.id}>: ` +
+        `${resources.ram} GB RAM, ${resources.disk} GB disk, ${resources.cpu} CPU cores. ` +
+        (server.runtimeType === "local"
+          ? "RAM and CPU limits are not enforced in Local runtime."
+          : "The server is stopped; start it again to use the new limits.")
+      );
+      return;
+    }
+
     if (!interaction.inGuild()) {
       await interaction.reply({ content: "Use this command in a Discord server.", ephemeral: true });
       return;
@@ -776,6 +853,20 @@ const handleMessage = async (message: Message) => {
       } catch (error) {
         await message.reply(error instanceof Error ? error.message : "The request failed.");
       }
+    } else if (command === "!supgrade") {
+      try {
+        const { targetDiscordId, serverId, resources } = readUpgradeArgs(args);
+        const server = await upgradeUserServer(message.author.id, targetDiscordId, serverId, resources);
+        await message.reply(
+          `Upgraded **${server.name}** for <@${targetDiscordId}>: ` +
+          `${resources.ram} GB RAM, ${resources.disk} GB disk, ${resources.cpu} CPU cores. ` +
+          (server.runtimeType === "local"
+            ? "RAM and CPU limits are not enforced in Local runtime."
+            : "The server is stopped; start it again to use the new limits.")
+        );
+      } catch (error) {
+        await message.reply(error instanceof Error ? error.message : "The request failed.");
+      }
     }
     return;
   }
@@ -835,6 +926,14 @@ const buildSlashCommands = async () => {
       .setName("delete-server")
       .setDescription("Delete one of your panel servers")
       .addStringOption(option => option.setName("id").setDescription("Server ID to delete").setRequired(true)),
+    new SlashCommandBuilder()
+      .setName("supgrade")
+      .setDescription("Upgrade a linked user's server resources")
+      .addUserOption(option => option.setName("member").setDescription("Discord user who owns the server").setRequired(true))
+      .addStringOption(option => option.setName("server-id").setDescription("Server ID").setRequired(true))
+      .addNumberOption(option => option.setName("ram").setDescription("New RAM in GB").setMinValue(1).setMaxValue(128).setRequired(true))
+      .addNumberOption(option => option.setName("disk").setDescription("New disk in GB").setMinValue(1).setMaxValue(2048).setRequired(true))
+      .addNumberOption(option => option.setName("cpu").setDescription("New CPU cores").setMinValue(0.1).setMaxValue(64).setRequired(true)),
     serverTypeOption(new SlashCommandBuilder().setName("free-server").setDescription("Claim your one free server"), choices),
     serverTypeOption(new SlashCommandBuilder()
       .setName("screate")
