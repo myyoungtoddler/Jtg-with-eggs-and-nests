@@ -297,6 +297,34 @@ const provisionPanelServer = async (
   return data;
 };
 
+const notifyServerCreated = async (
+  discordId: string,
+  serverChoice: ServerChoice,
+  server: any,
+  createdByAdmin: boolean
+) => {
+  try {
+    if (!discordClient) throw new Error("Discord bot client is unavailable.");
+    const recipient = await discordClient.users.fetch(discordId);
+    const creationMessage = createdByAdmin
+      ? "An administrator created a server for you."
+      : "Your free server has been created.";
+    await recipient.send(
+      `${creationMessage}\n` +
+      `Type: **${serverChoice.name}**\n` +
+      `Server: **${server.name}**\n` +
+      `Server ID: \`${server.id}\`\n` +
+      "Open your panel to manage it."
+    );
+    await recordDiscordBotLog("INFO", `Sent server-created DM to Discord user ${discordId} for server ${server.id}.`);
+  } catch (error) {
+    await recordDiscordBotLog(
+      "WARN",
+      `Could not DM Discord user ${discordId} about server ${server?.id}: ${error instanceof Error ? error.message : String(error)}`
+    );
+  }
+};
+
 const createFreeServer = async (discordId: string, serverChoice: ServerChoice) => {
   if (!await isDiscordEnabled()) throw new Error("Discord server creation is disabled by the panel administrator.");
   const owner = await getLinkedPanelUser(discordId);
@@ -312,7 +340,9 @@ const createFreeServer = async (discordId: string, serverChoice: ServerChoice) =
 
     const settings = await readJSON("settings.json") as DiscordSettings | null || {};
     const preset = getPresets(settings)[serverChoice.presetType];
-    return await provisionPanelServer(owner, serverChoice, preset, true);
+    const server = await provisionPanelServer(owner, serverChoice, preset, true);
+    await notifyServerCreated(discordId, serverChoice, server, false);
+    return server;
   } finally {
     creationLocks.delete(owner.id);
   }
@@ -331,7 +361,9 @@ const createAdminServer = async (
   }
   const target = await getLinkedPanelUser(targetDiscordId);
   if (!target) throw new Error("That Discord member must link an existing panel account first.");
-  return provisionPanelServer(target, serverChoice, resources, false, actor);
+  const server = await provisionPanelServer(target, serverChoice, resources, false, actor);
+  await notifyServerCreated(targetDiscordId, serverChoice, server, true);
+  return server;
 };
 
 const validResources = (resources: Preset) =>
@@ -467,6 +499,13 @@ const handleMessage = async (message: Message) => {
       const { targetDiscordId, serverChoice, resources } = await readAdminServerArgs(args);
       const server = await createAdminServer(message.author.id, targetDiscordId, serverChoice, resources);
       await message.reply(`Created **${server.name}** for <@${targetDiscordId}>. Server ID: \`${server.id}\`.`);
+    } else if (command === "!free-servers" || command === "!free-server") {
+      if (!args[0]) {
+        throw new Error("Usage: !free-servers <software-id> (for example: paper, spigot, nodejs, python)");
+      }
+      const serverChoice = await resolveServerChoice(args[0]);
+      const server = await createFreeServer(message.author.id, serverChoice);
+      await message.reply(`Your ${serverChoice.name} server **${server.name}** is ready. Server ID: \`${server.id}\`.`);
     }
   } catch (error) {
     await message.reply(error instanceof Error ? error.message : "The request failed.");

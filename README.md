@@ -32,7 +32,9 @@ Users can run `/link` or `!link` in a Discord server to receive private linking 
 !screate @member <software-id> <ram GB> <disk GB> <cpu cores>
 ```
 
-For `!screate`, use a Minecraft egg ID such as `paper` or `spigot`, or use `nodejs` or `python`.
+For `!screate`, use a Minecraft egg ID such as `paper` or `spigot`, or use `nodejs` or `python`. Linked users can also claim their free server with `!free-servers <software-id>`, for example `!free-servers paper`.
+
+After a free server is created or an administrator creates one for a linked user, the bot DMs that user the server name and ID. The user must allow DMs from the bot; failed notifications are recorded in the Discord bot logs.
 
 The bot token can be changed under **Admin Settings → Discord Bot**; it is validated with Discord before replacing the locally stored token. The Main Panel reads the protected token file from shared `.data` storage and connects or reconnects the bot. Recent connection, validation, and command errors appear in the same settings section, with the full bounded log stored in `.data/discord-bot.log`. Free-server RAM, disk allocation, and CPU presets are editable in the same section. Docker enforces RAM and CPU limits; disk is currently an allocation value and is not a physical quota.
 
