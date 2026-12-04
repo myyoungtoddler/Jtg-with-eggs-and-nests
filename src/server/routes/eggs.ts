@@ -5,9 +5,19 @@ import { requireAuth } from "../middleware/auth.js";
 import { EggDefinition, EggNest, VPS_INSTALL_DISTROS } from "../../utils/eggCatalog.js";
 import { getEggNests, saveEggNests } from "../services/eggCatalog.js";
 import { readJSON } from "../services/db.js";
+import { refreshDiscordCommands } from "../services/discordBot.js";
 
 const router = express.Router();
 router.use(requireAuth);
+
+const saveEggCatalog = async (nests: EggNest[]) => {
+  await saveEggNests(nests);
+  try {
+    await refreshDiscordCommands();
+  } catch (error) {
+    console.error("[Discord] Failed to refresh software choices after egg catalog update:", error);
+  }
+};
 
 const requireAdmin = (req: express.Request, res: express.Response) => {
   const user = (req as any).user;
@@ -118,7 +128,7 @@ router.post("/nests", async (req, res) => {
     eggs: []
   };
   nests.push(nest);
-  await saveEggNests(nests);
+  await saveEggCatalog(nests);
   res.status(201).json(nest);
 });
 
@@ -131,7 +141,7 @@ router.put("/nests/:nestId", async (req, res) => {
   if (!name) return res.status(400).json({ error: "Nest name is required." });
   nest.name = name;
   nest.description = String(req.body.description || "").trim();
-  await saveEggNests(nests);
+  await saveEggCatalog(nests);
   res.json(nest);
 });
 
@@ -146,7 +156,7 @@ router.delete("/nests/:nestId", async (req, res) => {
     return res.status(409).json({ error: "This nest contains eggs used by existing servers." });
   }
   nests.splice(index, 1);
-  await saveEggNests(nests);
+  await saveEggCatalog(nests);
   res.json({ success: true });
 });
 
@@ -158,7 +168,7 @@ router.post("/nests/:nestId/eggs", async (req, res) => {
   const egg = makeEgg(req.body, nest.id);
   if (typeof egg === "string") return res.status(400).json({ error: egg });
   nest.eggs.push(egg);
-  await saveEggNests(nests);
+  await saveEggCatalog(nests);
   res.status(201).json(egg);
 });
 
@@ -179,7 +189,7 @@ router.post("/nests/:nestId/import", async (req, res) => {
   }, nest.id);
   if (typeof imported === "string") return res.status(400).json({ error: imported });
   nest.eggs.push(imported);
-  await saveEggNests(nests);
+  await saveEggCatalog(nests);
   res.status(201).json(imported);
 });
 
@@ -193,7 +203,7 @@ router.put("/nests/:nestId/eggs/:eggId", async (req, res) => {
   const egg = makeEgg(req.body, nest.id, req.params.eggId);
   if (typeof egg === "string") return res.status(400).json({ error: egg });
   nest.eggs[index] = egg;
-  await saveEggNests(nests);
+  await saveEggCatalog(nests);
   res.json(egg);
 });
 
@@ -209,7 +219,7 @@ router.delete("/nests/:nestId/eggs/:eggId", async (req, res) => {
     return res.status(409).json({ error: "This egg is used by an existing server." });
   }
   nest.eggs.splice(index, 1);
-  await saveEggNests(nests);
+  await saveEggCatalog(nests);
   res.json({ success: true });
 });
 

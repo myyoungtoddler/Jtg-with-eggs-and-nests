@@ -13,25 +13,29 @@ import {
 } from "discord.js";
 import jwt from "jsonwebtoken";
 import { readJSON, writeJSON } from "./db.js";
+import { getEggNests } from "./eggCatalog.js";
 
-type ServerType = "minecraft" | "nodejs" | "python";
+type PresetType = "minecraft" | "nodejs" | "python";
+type ServerChoice = {
+  name: string;
+  value: string;
+  eggId: string;
+  nestId: string;
+  eggType: string;
+  presetType: PresetType;
+};
 type Preset = { ram: number; disk: number; cpu: number };
 type DiscordSettings = {
   discordBotEnabled?: boolean;
-  discordServerPresets?: Partial<Record<ServerType, Partial<Preset>>>;
+  discordServerPresets?: Partial<Record<PresetType, Partial<Preset>>>;
 };
 
-export const DEFAULT_DISCORD_PRESETS: Record<ServerType, Preset> = {
+export const DEFAULT_DISCORD_PRESETS: Record<PresetType, Preset> = {
   minecraft: { ram: 2, disk: 10, cpu: 1 },
   nodejs: { ram: 1, disk: 5, cpu: 0.5 },
   python: { ram: 1, disk: 5, cpu: 0.5 }
 };
 
-const EGG_IDS: Record<ServerType, string> = {
-  minecraft: "paper",
-  nodejs: "nodejs",
-  python: "python"
-};
 const JWT_SECRET = process.env.JWT_SECRET || "jtg-panel-super-secret";
 const PORT = Number(process.env.PORT || (process.env.NODE_ENV === "development" ? 3000 : 6767));
 const creationLocks = new Set<string>();
@@ -39,18 +43,74 @@ let discordClient: Client | null = null;
 let discordStarting = false;
 let redeemingLinkCode = false;
 
-const getPresets = (settings: DiscordSettings): Record<ServerType, Preset> => {
+const getPresets = (settings: DiscordSettings): Record<PresetType, Preset> => {
   const saved = settings.discordServerPresets || {};
   return Object.fromEntries(
     Object.entries(DEFAULT_DISCORD_PRESETS).map(([type, defaults]) => {
-      const preset = saved[type as ServerType] || {};
+      const preset = saved[type as PresetType] || {};
       return [type, {
         ram: Number(preset.ram ?? defaults.ram),
         disk: Number(preset.disk ?? defaults.disk),
         cpu: Number(preset.cpu ?? defaults.cpu)
       }];
     })
-  ) as Record<ServerType, Preset>;
+  ) as Record<PresetType, Preset>;
+};
+
+const getServerChoices = async (): Promise<ServerChoice[]> => {
+  const nests = await getEggNests();
+  const eggs = nests.flatMap(nest => nest.eggs);
+  const seenMinecraftIds = new Set<string>();
+  const minecraftChoices = eggs
+    .filter(egg => {
+      if (egg.runtime !== "minecraft" || egg.id.length > 90 || seenMinecraftIds.has(egg.id)) return false;
+      seenMinecraftIds.add(egg.id);
+      return true;
+    })
+    .slice(0, 23)
+    .map(egg => ({
+      name: `${egg.name} (Minecraft)`.slice(0, 100),
+      value: `minecraft:${egg.id}`,
+      eggId: egg.id,
+      nestId: egg.nestId,
+      eggType: egg.type,
+      presetType: "minecraft" as const
+    }));
+  const runtimeChoices = (["nodejs", "python"] as const).flatMap(id => {
+    const egg = eggs.find(item => item.id === id && item.runtime === "generic" && item.type === id);
+    if (!egg) return [];
+    return [{
+      name: egg.name.slice(0, 100),
+      value: id,
+      eggId: egg.id,
+      nestId: egg.nestId,
+      eggType: egg.type,
+      presetType: id
+    }];
+  });
+  const usedNames = new Set<string>();
+  return [...minecraftChoices, ...runtimeChoices].map(choice => {
+    if (!usedNames.has(choice.name)) {
+      usedNames.add(choice.name);
+      return choice;
+    }
+    const egg = eggs.find(item => item.id === choice.eggId && item.nestId === choice.nestId);
+    const uniqueName = `${choice.name.slice(0, 85)} [${egg?.id.slice(0, 10) || choice.eggId.slice(0, 10)}]`;
+    usedNames.add(uniqueName);
+    return { ...choice, name: uniqueName };
+  });
+};
+
+const resolveServerChoice = async (value: string): Promise<ServerChoice> => {
+  const choices = await getServerChoices();
+  const choice = choices.find(item =>
+    item.value.toLowerCase() === value.toLowerCase() ||
+    item.eggId.toLowerCase() === value.toLowerCase()
+  );
+  if (!choice) {
+    throw new Error("Choose an available Minecraft software type, Node.js, or Python server.");
+  }
+  return choice;
 };
 
 const isDiscordEnabled = async () => {
@@ -123,7 +183,7 @@ const getAvailablePort = async () => {
 
 const provisionPanelServer = async (
   owner: any,
-  serverType: ServerType,
+  serverChoice: ServerChoice,
   resources: Preset,
   markFreeServer: boolean,
   actingAdmin?: any
@@ -140,7 +200,11 @@ const provisionPanelServer = async (
   const port = await getAvailablePort();
   const suffix = Math.random().toString(36).slice(2, 7);
   const safeOwner = String(owner.username || "user").toLowerCase().replace(/[^a-z0-9-]/g, "-").slice(0, 20);
-  const typeLabel = serverType === "nodejs" ? "node" : serverType;
+  const typeLabel = serverChoice.presetType === "nodejs"
+    ? "node"
+    : serverChoice.presetType === "python"
+      ? "python"
+      : serverChoice.eggId.toLowerCase().replace(/[^a-z0-9-]/g, "-").slice(0, 20);
   const name = `${typeLabel}-${safeOwner}-${suffix}`;
   const token = jwt.sign(
     { id: admin.id, role: admin.role, passwordVersion: admin.passwordVersion || 0 },
@@ -154,8 +218,9 @@ const provisionPanelServer = async (
     disk: resources.disk,
     cpu: Math.round(resources.cpu * 100),
     port,
-    type: EGG_IDS[serverType],
-    eggId: EGG_IDS[serverType],
+    type: serverChoice.eggType,
+    eggId: serverChoice.eggId,
+    nestId: serverChoice.nestId,
     ownerId: owner.id,
     discordFreeServer: markFreeServer,
     enforceResourceLimits: true
@@ -166,7 +231,7 @@ const provisionPanelServer = async (
   return data;
 };
 
-const createFreeServer = async (discordId: string, serverType: ServerType) => {
+const createFreeServer = async (discordId: string, serverChoice: ServerChoice) => {
   if (!await isDiscordEnabled()) throw new Error("Discord server creation is disabled by the panel administrator.");
   const owner = await getLinkedPanelUser(discordId);
   if (!owner) throw new Error("Link your existing panel account first with /link. Generate a code from your panel account page.");
@@ -180,8 +245,8 @@ const createFreeServer = async (discordId: string, serverType: ServerType) => {
     }
 
     const settings = await readJSON("settings.json") as DiscordSettings | null || {};
-    const preset = getPresets(settings)[serverType];
-    return await provisionPanelServer(owner, serverType, preset, true);
+    const preset = getPresets(settings)[serverChoice.presetType];
+    return await provisionPanelServer(owner, serverChoice, preset, true);
   } finally {
     creationLocks.delete(owner.id);
   }
@@ -190,7 +255,7 @@ const createFreeServer = async (discordId: string, serverType: ServerType) => {
 const createAdminServer = async (
   actorDiscordId: string,
   targetDiscordId: string,
-  serverType: ServerType,
+  serverChoice: ServerChoice,
   resources: Preset
 ) => {
   if (!await isDiscordEnabled()) throw new Error("Discord server creation is disabled by the panel administrator.");
@@ -200,7 +265,7 @@ const createAdminServer = async (
   }
   const target = await getLinkedPanelUser(targetDiscordId);
   if (!target) throw new Error("That Discord member must link an existing panel account first.");
-  return provisionPanelServer(target, serverType, resources, false, actor);
+  return provisionPanelServer(target, serverChoice, resources, false, actor);
 };
 
 const validResources = (resources: Preset) =>
@@ -208,29 +273,28 @@ const validResources = (resources: Preset) =>
   Number.isFinite(resources.disk) && resources.disk >= 1 && resources.disk <= 2048 &&
   Number.isFinite(resources.cpu) && resources.cpu >= 0.1 && resources.cpu <= 64;
 
-const readAdminServerArgs = (args: string[]) => {
+const readAdminServerArgs = async (args: string[]) => {
   const match = args[0]?.match(/^<@!?(\d+)>$/);
-  const serverType = args[1] as ServerType;
+  const type = args[1];
   const resources = {
     ram: Number(args[2]),
     disk: Number(args[3]),
     cpu: Number(args[4])
   };
-  if (!match || !["minecraft", "nodejs", "python"].includes(serverType) || !validResources(resources)) {
-    throw new Error("Usage: !screate @member <minecraft|nodejs|python> <ram GB> <disk GB> <cpu cores>");
+  if (!match || !type || !validResources(resources)) {
+    throw new Error("Usage: !screate @member <software> <ram GB> <disk GB> <cpu cores> (for example: paper, spigot, nodejs, python)");
   }
-  return { targetDiscordId: match[1], serverType, resources };
+  return { targetDiscordId: match[1], serverChoice: await resolveServerChoice(type), resources };
 };
 
-const serverTypeOption = (builder: SlashCommandOptionsOnlyBuilder) => builder.addStringOption(option =>
+const serverTypeOption = (
+  builder: SlashCommandOptionsOnlyBuilder,
+  choices: ServerChoice[]
+) => builder.addStringOption(option =>
   option.setName("type")
-    .setDescription("Server type")
+    .setDescription("Minecraft software, Node.js, or Python")
     .setRequired(true)
-    .addChoices(
-      { name: "Minecraft (Paper)", value: "minecraft" },
-      { name: "Node.js", value: "nodejs" },
-      { name: "Python", value: "python" }
-    )
+    .addChoices(...choices.map(({ name, value }) => ({ name, value })))
 );
 
 const replyWithError = async (interaction: ChatInputCommandInteraction, error: unknown) => {
@@ -272,23 +336,25 @@ const handleInteraction = async (interaction: ChatInputCommandInteraction) => {
 
     if (interaction.commandName === "free-server") {
       await interaction.deferReply({ ephemeral: true });
-      const type = interaction.options.getString("type", true) as ServerType;
-      const server = await createFreeServer(interaction.user.id, type);
-      await interaction.editReply(`Your ${type} server **${server.name}** is ready. Server ID: \`${server.id}\`.`);
+      const type = interaction.options.getString("type", true);
+      const serverChoice = await resolveServerChoice(type);
+      const server = await createFreeServer(interaction.user.id, serverChoice);
+      await interaction.editReply(`Your ${serverChoice.name} server **${server.name}** is ready. Server ID: \`${server.id}\`.`);
       return;
     }
 
     if (interaction.commandName === "screate") {
       await interaction.deferReply({ ephemeral: true });
       const target = interaction.options.getUser("member", true);
-      const type = interaction.options.getString("type", true) as ServerType;
+      const type = interaction.options.getString("type", true);
+      const serverChoice = await resolveServerChoice(type);
       const resources = {
         ram: interaction.options.getNumber("ram", true),
         disk: interaction.options.getNumber("disk", true),
         cpu: interaction.options.getNumber("cpu", true)
       };
       if (!validResources(resources)) throw new Error("RAM must be 1-128 GB, disk 1-2048 GB, and CPU 0.1-64 cores.");
-      const server = await createAdminServer(interaction.user.id, target.id, type, resources);
+      const server = await createAdminServer(interaction.user.id, target.id, serverChoice, resources);
       await interaction.editReply(`Created **${server.name}** for <@${target.id}>. Server ID: \`${server.id}\`.`);
     }
   } catch (error) {
@@ -332,8 +398,8 @@ const handleMessage = async (message: Message) => {
         await message.reply("I could not DM you. Enable direct messages from server members, then run !link again.");
       }
     } else if (command === "!screate") {
-      const { targetDiscordId, serverType, resources } = readAdminServerArgs(args);
-      const server = await createAdminServer(message.author.id, targetDiscordId, serverType, resources);
+      const { targetDiscordId, serverChoice, resources } = await readAdminServerArgs(args);
+      const server = await createAdminServer(message.author.id, targetDiscordId, serverChoice, resources);
       await message.reply(`Created **${server.name}** for <@${targetDiscordId}>. Server ID: \`${server.id}\`.`);
     }
   } catch (error) {
@@ -341,20 +407,28 @@ const handleMessage = async (message: Message) => {
   }
 };
 
-const slashCommands = [
-  new SlashCommandBuilder()
-    .setName("link")
-    .setDescription("Get private instructions for linking your panel account"),
-  serverTypeOption(new SlashCommandBuilder().setName("free-server").setDescription("Claim your one free server")),
-  serverTypeOption(new SlashCommandBuilder()
-    .setName("screate")
-    .setDescription("Create a server for a linked panel user")
-    .addUserOption(option => option.setName("member").setDescription("Discord member who owns the server").setRequired(true))
-  )
-    .addNumberOption(option => option.setName("ram").setDescription("RAM in GB").setMinValue(1).setMaxValue(128).setRequired(true))
-    .addNumberOption(option => option.setName("disk").setDescription("Disk allocation in GB").setMinValue(1).setMaxValue(2048).setRequired(true))
-    .addNumberOption(option => option.setName("cpu").setDescription("CPU cores").setMinValue(0.1).setMaxValue(64).setRequired(true))
-].map(command => command.toJSON());
+const buildSlashCommands = async () => {
+  const choices = await getServerChoices();
+  return [
+    new SlashCommandBuilder()
+      .setName("link")
+      .setDescription("Get private instructions for linking your panel account"),
+    serverTypeOption(new SlashCommandBuilder().setName("free-server").setDescription("Claim your one free server"), choices),
+    serverTypeOption(new SlashCommandBuilder()
+      .setName("screate")
+      .setDescription("Create a server for a linked panel user")
+      .addUserOption(option => option.setName("member").setDescription("Discord member who owns the server").setRequired(true)),
+    choices)
+      .addNumberOption(option => option.setName("ram").setDescription("RAM in GB").setMinValue(1).setMaxValue(128).setRequired(true))
+      .addNumberOption(option => option.setName("disk").setDescription("Disk allocation in GB").setMinValue(1).setMaxValue(2048).setRequired(true))
+      .addNumberOption(option => option.setName("cpu").setDescription("CPU cores").setMinValue(0.1).setMaxValue(64).setRequired(true))
+  ].map(command => command.toJSON());
+};
+
+export const refreshDiscordCommands = async () => {
+  if (!discordClient?.isReady()) return;
+  await discordClient.application.commands.set(await buildSlashCommands());
+};
 
 export const refreshDiscordBot = async () => {
   const shouldRun = await isDiscordEnabled();
@@ -387,7 +461,7 @@ export const refreshDiscordBot = async () => {
   client.on(Events.MessageCreate, message => void handleMessage(message));
   client.once(Events.ClientReady, async readyClient => {
     try {
-      await readyClient.application.commands.set(slashCommands);
+      await refreshDiscordCommands();
       console.log(`[Discord] Bot connected as ${readyClient.user.tag}; slash commands registered.`);
     } catch (error) {
       console.error("[Discord] Connected, but slash-command registration failed:", error);

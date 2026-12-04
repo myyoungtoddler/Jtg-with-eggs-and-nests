@@ -12,7 +12,7 @@ const initialPresets: Presets = {
 };
 
 const presetLabels: Record<keyof Presets, string> = {
-  minecraft: "Minecraft (Paper)",
+  minecraft: "Minecraft (all software types)",
   nodejs: "Node.js",
   python: "Python"
 };
