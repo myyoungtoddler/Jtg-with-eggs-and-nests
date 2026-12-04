@@ -930,6 +930,135 @@ show_status() {
     echo ""
 }
 
+configure_discord_bot() {
+    local TARGET="$1"
+    [ "$TARGET" = "main" ] || return 0
+
+    local SETUP_DISCORD="no"
+    local BOT_TOKEN="${JTG_DISCORD_BOT_TOKEN:-}"
+    if [ -n "$BOT_TOKEN" ]; then
+        SETUP_DISCORD="yes"
+    elif [ -t 0 ]; then
+        echo ""
+        while true; do
+            echo -ne "  ${CYAN}Do you want to setup discord bot verification? (yes/no)${NC}: "
+            read -r SETUP_DISCORD
+            case "$SETUP_DISCORD" in
+                [Yy]|[Yy][Ee][Ss]|[Nn]|[Nn][Oo]) break ;;
+                *) log_warn "Please answer yes or no." ;;
+            esac
+        done
+    else
+        unset DISCORD_BOT_TOKEN JTG_DISCORD_BOT_TOKEN
+        log_info "Skipping Discord bot setup because this is a non-interactive install."
+        return 0
+    fi
+
+    case "$SETUP_DISCORD" in
+        [Yy]|[Yy][Ee][Ss])
+            ;;
+        *)
+            local ENV_TMP
+            ENV_TMP=$(mktemp) || return 1
+            if ! awk '!/^DISCORD_BOT_TOKEN=/' .env > "$ENV_TMP"; then
+                rm -f "$ENV_TMP"
+                log_error "Could not update .env while disabling Discord bot verification."
+                return 1
+            fi
+            mv "$ENV_TMP" .env || return 1
+            chmod 600 .env || return 1
+            node -e 'const fs=require("fs");const p=".data/settings.json";let s={};if(fs.existsSync(p))s=JSON.parse(fs.readFileSync(p,"utf8"));s.discordBotEnabled=false;fs.writeFileSync(p,JSON.stringify(s,null,2));' || {
+                log_error "Could not save Discord bot settings."
+                return 1
+            }
+            unset DISCORD_BOT_TOKEN JTG_DISCORD_BOT_TOKEN
+            log_info "Discord bot verification will remain disabled."
+            return 0
+            ;;
+    esac
+
+    log_warn "In the Discord Developer Portal, enable Message Content Intent before continuing; it is required for !screate."
+    while [ -z "$BOT_TOKEN" ]; do
+        echo -ne "  ${CYAN}Enter Discord bot token (input hidden)${NC}: "
+        read -r -s BOT_TOKEN
+        echo ""
+        if [ -z "$BOT_TOKEN" ]; then
+            log_warn "Bot token cannot be empty."
+        fi
+    done
+
+    if ! command -v curl > /dev/null 2>&1; then
+        unset BOT_TOKEN DISCORD_BOT_TOKEN JTG_DISCORD_BOT_TOKEN
+        log_error "curl is required to validate the Discord bot token."
+        return 1
+    fi
+
+    local HTTP_STATUS
+    local RESPONSE
+    local BOT_ID
+    while true; do
+        RESPONSE=$(curl --config - --silent --show-error --write-out '\n%{http_code}' <<EOF
+url = "https://discord.com/api/v10/users/@me"
+header = "Authorization: Bot ${BOT_TOKEN}"
+EOF
+        )
+        HTTP_STATUS="${RESPONSE##*$'\n'}"
+        if [ "$HTTP_STATUS" = "200" ]; then
+            local BOT_PROFILE="${RESPONSE%$'\n'*}"
+            BOT_ID=$(printf '%s' "$BOT_PROFILE" | node -e 'let body="";process.stdin.on("data",chunk=>body+=chunk);process.stdin.on("end",()=>{const profile=JSON.parse(body);if(!/^\d+$/.test(profile.id))process.exit(1);process.stdout.write(profile.id);});') || {
+                unset BOT_TOKEN
+                log_error "Discord accepted the token but did not return a valid bot ID."
+                return 1
+            }
+            break
+        fi
+        if [ "$HTTP_STATUS" != "401" ] && [ "$HTTP_STATUS" != "403" ]; then
+            unset BOT_TOKEN
+            log_error "Could not validate the Discord token (HTTP ${HTTP_STATUS:-request failed}). Check network access and try again."
+            return 1
+        fi
+        log_error "Discord did not accept that bot token (HTTP ${HTTP_STATUS})."
+        if [ ! -t 0 ]; then
+            unset BOT_TOKEN
+            return 1
+        fi
+        BOT_TOKEN=""
+        while [ -z "$BOT_TOKEN" ]; do
+            echo -ne "  ${CYAN}Enter a valid Discord bot token (input hidden)${NC}: "
+            read -r -s BOT_TOKEN
+            echo ""
+            if [ -z "$BOT_TOKEN" ]; then
+                log_warn "Bot token cannot be empty."
+            fi
+        done
+    done
+
+    local ENV_TMP
+    ENV_TMP=$(mktemp) || return 1
+    if ! awk '!/^DISCORD_BOT_TOKEN=/' .env > "$ENV_TMP"; then
+        rm -f "$ENV_TMP"
+        log_error "Could not update .env with the Discord bot token."
+        return 1
+    fi
+    if ! printf 'DISCORD_BOT_TOKEN=%s\n' "$BOT_TOKEN" >> "$ENV_TMP"; then
+        rm -f "$ENV_TMP"
+        log_error "Could not save the Discord bot token."
+        return 1
+    fi
+    mv "$ENV_TMP" .env || return 1
+    chmod 600 .env || return 1
+    node -e 'const fs=require("fs");const p=".data/settings.json";let s={};if(fs.existsSync(p))s=JSON.parse(fs.readFileSync(p,"utf8"));s.discordBotEnabled=true;fs.writeFileSync(p,JSON.stringify(s,null,2));' || {
+        log_error "Could not save Discord bot settings."
+        return 1
+    }
+
+    unset BOT_TOKEN
+    log_success "Discord bot token validated and stored securely in .env."
+    echo -e "  ${CYAN}Invite the bot to a Discord server:${NC} https://discord.com/oauth2/authorize?client_id=${BOT_ID}&scope=bot%20applications.commands&permissions=3072"
+    log_warn "Enable the Message Content Intent in the Discord Developer Portal to use !screate and !link."
+    return 0
+}
+
 install_panel() {
     local TARGET=$1
     local PANEL_NAME="Main Panel"
@@ -1055,6 +1184,9 @@ install_panel() {
             RUNTIME_ARG="local"
             execute_step "Java Runtime Environment" install_java
             execute_step "Node.js & PM2 Environment Setup" setup_node_env "local"
+        fi
+        if [ "$TARGET" = "main" ]; then
+            configure_discord_bot "$TARGET" || return 1
         fi
         execute_step "NPM Dependencies Installation" install_dependencies
         if [ "$TARGET" = "main" ]; then

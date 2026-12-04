@@ -7,6 +7,7 @@ import util from "util";
 const execPromise = util.promisify(exec);
 import { readJSON, writeJSON } from "../services/db.js";
 import bcrypt from "bcryptjs";
+import { DEFAULT_DISCORD_PRESETS, refreshDiscordBot } from "../services/discordBot.js";
 
 const router = express.Router();
 
@@ -323,6 +324,56 @@ router.put("/settings", async (req, res) => {
   await writeJSON("settings.json", settings);
   req.app.get("io")?.emit("settings_updated");
   res.json({ success: true, defaultRuntime: settings.defaultRuntime, defaultAllocationHost: settings.defaultAllocationHost || "" });
+});
+
+router.get("/discord-bot", async (req, res) => {
+  const user = (req as any).user;
+  if (user.role !== "admin" && user.role !== "owner") return res.status(403).json({ error: "Forbidden" });
+  const settings = await readJSON("settings.json") || {};
+  const configured = Boolean(process.env.DISCORD_BOT_TOKEN);
+  res.json({
+    configured,
+    enabled: configured && settings.discordBotEnabled !== false,
+    presets: Object.fromEntries(Object.entries(DEFAULT_DISCORD_PRESETS).map(([type, preset]) => [
+      type,
+      { ...preset, ...(settings.discordServerPresets?.[type] || {}) }
+    ]))
+  });
+});
+
+router.put("/discord-bot", async (req, res) => {
+  const user = (req as any).user;
+  if (user.role !== "admin" && user.role !== "owner") return res.status(403).json({ error: "Forbidden" });
+  const configured = Boolean(process.env.DISCORD_BOT_TOKEN);
+  if (req.body.enabled === true && !configured) {
+    return res.status(400).json({ error: "Set up a valid Discord bot token during panel installation first." });
+  }
+
+  const allowedTypes = ["minecraft", "nodejs", "python"];
+  const presets = req.body.presets;
+  if (!presets || typeof presets !== "object" || Array.isArray(presets)) {
+    return res.status(400).json({ error: "Server presets are required." });
+  }
+  const normalized: Record<string, { ram: number; disk: number; cpu: number }> = {};
+  for (const type of allowedTypes) {
+    const preset = presets[type];
+    const ram = Number(preset?.ram);
+    const disk = Number(preset?.disk);
+    const cpu = Number(preset?.cpu);
+    if (!Number.isFinite(ram) || ram < 1 || ram > 128 ||
+        !Number.isFinite(disk) || disk < 1 || disk > 2048 ||
+        !Number.isFinite(cpu) || cpu < 0.1 || cpu > 64) {
+      return res.status(400).json({ error: `${type} preset must use 1-128 GB RAM, 1-2048 GB disk, and 0.1-64 CPU cores.` });
+    }
+    normalized[type] = { ram, disk, cpu };
+  }
+
+  const settings = await readJSON("settings.json") || {};
+  settings.discordBotEnabled = Boolean(req.body.enabled) && configured;
+  settings.discordServerPresets = normalized;
+  await writeJSON("settings.json", settings);
+  await refreshDiscordBot();
+  res.json({ success: true, configured, enabled: settings.discordBotEnabled, presets: normalized });
 });
 
 router.post("/update", async (req, res) => {

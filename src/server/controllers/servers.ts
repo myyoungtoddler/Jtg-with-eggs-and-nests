@@ -316,6 +316,14 @@ export const createServer = async (req: Request, res: Response) => {
     nestId = selectedEgg.nestId;
     eggId = selectedEgg.id;
   }
+  const numericRam = Number(ram);
+  const numericDisk = Number(disk || 10);
+  const numericCpu = Number(cpu || 100);
+  if (!Number.isFinite(numericRam) || numericRam <= 0 ||
+      !Number.isFinite(numericDisk) || numericDisk <= 0 ||
+      !Number.isFinite(numericCpu) || numericCpu <= 0) {
+    return res.status(400).json({ error: "RAM, disk, and CPU allocations must be positive numbers." });
+  }
   const eggEnvironment = Object.fromEntries((selectedEgg?.variables || []).map(variable => {
     const requestedValue = requestedEggEnvironment?.[variable.envVariable];
     const value = variable.userEditable && requestedValue !== undefined ? String(requestedValue) : variable.defaultValue;
@@ -342,9 +350,11 @@ export const createServer = async (req: Request, res: Response) => {
     id,
     name,
     owner: owner || ownerId || user.id, // Support assigning owner at creation
-    ram,
-    cpu: cpu || 100,
-    disk: disk || 10,
+    ram: numericRam,
+    cpu: numericCpu,
+    disk: numericDisk,
+    discordFreeServer: req.body.discordFreeServer === true,
+    enforceResourceLimits: req.body.enforceResourceLimits === true,
     port,
     ipAlias: String(ipAlias || settings.defaultAllocationHost || "").trim(),
     runtimeType: runtimeType || "docker",

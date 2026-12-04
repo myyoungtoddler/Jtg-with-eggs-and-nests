@@ -645,6 +645,10 @@ export const createServerContainer = async (serverData: any, nodeId?: string) =>
         [`${serverData.port}/udp`]: {}
       },
       HostConfig: {
+        ...(serverData.enforceResourceLimits ? {
+          Memory: Math.round(Math.max(1, Number(serverData.ram || 1)) * 1024 * 1024 * 1024),
+          NanoCpus: Math.round(Math.max(1, Number(serverData.cpu || 100)) / 100 * 1_000_000_000)
+        } : {}),
         PortBindings: {
           [`${serverData.port}/tcp`]: [
             {

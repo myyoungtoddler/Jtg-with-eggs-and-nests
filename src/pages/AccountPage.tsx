@@ -101,6 +101,12 @@ export default function AccountPage(): React.ReactElement {
   const [isSavingSettings, setIsSavingSettings] = useState(false);
   const [isProcessing, setIsProcessing] = useState(false);
   const [isUpdatingSystem, setIsUpdatingSystem] = useState(false);
+  const [discordConfigured, setDiscordConfigured] = useState(false);
+  const [discordEnabled, setDiscordEnabled] = useState(false);
+  const [discordLinked, setDiscordLinked] = useState(false);
+  const [discordLinkCode, setDiscordLinkCode] = useState("");
+  const [discordLinkError, setDiscordLinkError] = useState("");
+  const [discordBusy, setDiscordBusy] = useState(false);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
 
@@ -192,6 +198,44 @@ export default function AccountPage(): React.ReactElement {
     fetchUsers();
     if (panelBackgroundBlur !== undefined) setTempBgBlur(panelBackgroundBlur);
   }, [user]);
+
+  useEffect(() => {
+    if (!user?.id) return;
+    axios.get("/api/auth/discord/status")
+      .then(({ data }) => {
+        setDiscordConfigured(Boolean(data.configured));
+        setDiscordEnabled(Boolean(data.enabled));
+        setDiscordLinked(Boolean(data.linked));
+      })
+      .catch(() => setDiscordLinkError("Could not load Discord link status."));
+  }, [user?.id]);
+
+  const createDiscordLinkCode = async () => {
+    setDiscordBusy(true);
+    setDiscordLinkError("");
+    try {
+      const { data } = await axios.post("/api/auth/discord/link-code");
+      setDiscordLinkCode(data.code);
+    } catch (error: any) {
+      setDiscordLinkError(error.response?.data?.error || "Could not create a Discord link code.");
+    } finally {
+      setDiscordBusy(false);
+    }
+  };
+
+  const unlinkDiscord = async () => {
+    setDiscordBusy(true);
+    setDiscordLinkError("");
+    try {
+      await axios.delete("/api/auth/discord/link");
+      setDiscordLinked(false);
+      setDiscordLinkCode("");
+    } catch (error: any) {
+      setDiscordLinkError(error.response?.data?.error || "Could not unlink Discord.");
+    } finally {
+      setDiscordBusy(false);
+    }
+  };
 
   const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>, type: "logo" | "background" = "logo") => {
     if (e.target.files && e.target.files.length > 0) {
@@ -474,6 +518,45 @@ export default function AccountPage(): React.ReactElement {
                 {(user.role === 'admin' || user.role === 'owner') && <Shield size={14} className="text-theme-700" />}
               </p>
             </div>
+          </div>
+
+          <div className="relative z-10 border-t border-border-subtle pt-6 mb-8">
+            <h3 className="text-lg font-semibold text-foreground mb-2">Discord account link</h3>
+            {!discordConfigured ? (
+              <p className="text-sm text-muted-foreground">Discord bot verification is not configured on this panel.</p>
+            ) : !discordEnabled ? (
+              <p className="text-sm text-muted-foreground">Discord bot verification is disabled by the panel administrator.</p>
+            ) : discordLinked ? (
+              <div className="flex flex-wrap items-center gap-3">
+                <p className="text-sm text-green-400">Your panel account is linked to Discord.</p>
+                <button
+                  type="button"
+                  disabled={discordBusy}
+                  onClick={unlinkDiscord}
+                  className="rounded-lg border border-border px-4 py-2 text-sm text-foreground disabled:opacity-50"
+                >
+                  Unlink Discord
+                </button>
+              </div>
+            ) : (
+              <>
+                <p className="text-sm text-muted-foreground mb-3">
+                  Run <code>/link</code> or <code>!link</code> in Discord for private instructions. Generate a one-time code here, then send <code>!link &lt;code&gt;</code> in the bot DM. It expires after 10 minutes.
+                </p>
+                <button
+                  type="button"
+                  disabled={discordBusy}
+                  onClick={createDiscordLinkCode}
+                  className="rounded-lg bg-theme-600 px-4 py-2 text-sm font-semibold text-white disabled:opacity-50"
+                >
+                  {discordBusy ? "Working..." : "Generate Discord Link Code"}
+                </button>
+                {discordLinkCode && (
+                  <p className="mt-3 font-mono text-lg text-foreground select-all">{discordLinkCode}</p>
+                )}
+              </>
+            )}
+            {discordLinkError && <p className="mt-2 text-sm text-red-400">{discordLinkError}</p>}
           </div>
 
           {(user.isGoogleUser || user.googleId) && (

@@ -19,6 +19,23 @@ Menu Options:
 
 ---
 
+## Optional Discord Bot
+
+When installing the Main Panel, answer **yes** to the Discord bot setup prompt and enter a bot token. The installer validates it with Discord and stores it in the local `.env` file with restricted permissions. Do not share or commit that file.
+
+Invite the bot with the `bot` and `applications.commands` scopes. Enable the **Message Content Intent** in the Discord Developer Portal to use prefix commands (`!link` in a direct message and `!screate` in a server).
+
+Users can run `/link` or `!link` in a Discord server to receive private linking instructions. They generate a one-time code on their panel Account page and send `!link <code>` to the bot in a DM. The bot never asks for panel passwords or email addresses. They can then claim one free server with `/free-server type`, choosing Minecraft, Node.js, or Python. Administrators whose Discord account is linked to a panel admin account can also create a server for another linked user with `/screate` or `!screate`:
+
+```text
+/screate member type ram disk cpu
+!screate @member <minecraft|nodejs|python> <ram GB> <disk GB> <cpu cores>
+```
+
+Free-server RAM, disk allocation, and CPU presets are editable under **Admin Settings → Discord Bot**. Docker enforces RAM and CPU limits; disk is currently an allocation value and is not a physical quota.
+
+---
+
 ## Manual Installation
 
 1. Clone the repository:

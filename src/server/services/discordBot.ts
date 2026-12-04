@@ -1,0 +1,407 @@
+import axios from "axios";
+import crypto from "crypto";
+import {
+  Client,
+  Events,
+  GatewayIntentBits,
+  Partials,
+  SlashCommandBuilder,
+  type ChatInputCommandInteraction,
+  type Message,
+  type SlashCommandOptionsOnlyBuilder,
+  type User
+} from "discord.js";
+import jwt from "jsonwebtoken";
+import { readJSON, writeJSON } from "./db.js";
+
+type ServerType = "minecraft" | "nodejs" | "python";
+type Preset = { ram: number; disk: number; cpu: number };
+type DiscordSettings = {
+  discordBotEnabled?: boolean;
+  discordServerPresets?: Partial<Record<ServerType, Partial<Preset>>>;
+};
+
+export const DEFAULT_DISCORD_PRESETS: Record<ServerType, Preset> = {
+  minecraft: { ram: 2, disk: 10, cpu: 1 },
+  nodejs: { ram: 1, disk: 5, cpu: 0.5 },
+  python: { ram: 1, disk: 5, cpu: 0.5 }
+};
+
+const EGG_IDS: Record<ServerType, string> = {
+  minecraft: "paper",
+  nodejs: "nodejs",
+  python: "python"
+};
+const JWT_SECRET = process.env.JWT_SECRET || "jtg-panel-super-secret";
+const PORT = Number(process.env.PORT || (process.env.NODE_ENV === "development" ? 3000 : 6767));
+const creationLocks = new Set<string>();
+let discordClient: Client | null = null;
+let discordStarting = false;
+let redeemingLinkCode = false;
+
+const getPresets = (settings: DiscordSettings): Record<ServerType, Preset> => {
+  const saved = settings.discordServerPresets || {};
+  return Object.fromEntries(
+    Object.entries(DEFAULT_DISCORD_PRESETS).map(([type, defaults]) => {
+      const preset = saved[type as ServerType] || {};
+      return [type, {
+        ram: Number(preset.ram ?? defaults.ram),
+        disk: Number(preset.disk ?? defaults.disk),
+        cpu: Number(preset.cpu ?? defaults.cpu)
+      }];
+    })
+  ) as Record<ServerType, Preset>;
+};
+
+const isDiscordEnabled = async () => {
+  if (!process.env.DISCORD_BOT_TOKEN) return false;
+  const settings = await readJSON("settings.json") as DiscordSettings | null;
+  return settings?.discordBotEnabled !== false;
+};
+
+const getLinkedPanelUser = async (discordId: string) => {
+  const users = await readJSON("users.json") || [];
+  return users.find((user: any) => user.discordId === discordId) || null;
+};
+
+const LINK_INSTRUCTIONS =
+  "To link your panel account, open its Account page and generate a Discord link code. Then send `!link <code>` here in this DM. The code expires in 10 minutes. Never send your panel password or email in Discord.";
+
+const startAccountLink = async (discordUser: User) => {
+  const linkedUser = await getLinkedPanelUser(discordUser.id);
+  if (linkedUser) return { linked: true, messaged: false };
+  await discordUser.send(LINK_INSTRUCTIONS);
+  return { linked: false, messaged: true };
+};
+
+export const redeemDiscordLinkCode = async (discordId: string, code: string) => {
+  const normalizedCode = String(code || "").trim();
+  if (!/^[A-Za-z0-9_-]{12,64}$/.test(normalizedCode)) {
+    throw new Error("That link code is invalid or expired. Generate a fresh code in your panel account.");
+  }
+  if (redeemingLinkCode) throw new Error("Another Discord account link is being processed. Try again in a moment.");
+
+  redeemingLinkCode = true;
+  try {
+    const codeHash = crypto.createHash("sha256").update(normalizedCode).digest("hex");
+    const linkCodes = await readJSON("discord-link-codes.json") || [];
+    const codeIndex = linkCodes.findIndex((entry: any) =>
+      entry.codeHash === codeHash && new Date(entry.expiresAt).getTime() > Date.now()
+    );
+    if (codeIndex === -1) {
+      throw new Error("That link code is invalid or expired. Generate a fresh code in your panel account.");
+    }
+
+    const users = await readJSON("users.json") || [];
+    const user = users.find((entry: any) => entry.id === linkCodes[codeIndex].userId);
+    if (!user) throw new Error("The panel account for this code no longer exists.");
+    if (users.some((entry: any) => entry.id !== user.id && entry.discordId === discordId)) {
+      throw new Error("This Discord account is already linked to another panel account.");
+    }
+    if (user.discordId && user.discordId !== discordId) {
+      throw new Error("This panel account is already linked to a different Discord account. Unlink it first.");
+    }
+
+    user.discordId = discordId;
+    linkCodes.splice(codeIndex, 1);
+    await writeJSON("users.json", users);
+    await writeJSON("discord-link-codes.json", linkCodes);
+    return user.username;
+  } finally {
+    redeemingLinkCode = false;
+  }
+};
+
+const getAvailablePort = async () => {
+  const servers = await readJSON("servers.json") || [];
+  const usedPorts = new Set(servers.map((server: any) => Number(server.port)));
+  for (let port = 30000; port <= 60000; port++) {
+    if (!usedPorts.has(port)) return port;
+  }
+  throw new Error("No free server ports are available.");
+};
+
+const provisionPanelServer = async (
+  owner: any,
+  serverType: ServerType,
+  resources: Preset,
+  markFreeServer: boolean,
+  actingAdmin?: any
+) => {
+  const users = await readJSON("users.json") || [];
+  const admin = actingAdmin || users.find((user: any) => user.role === "owner" || user.role === "admin");
+  if (!admin || (admin.role !== "owner" && admin.role !== "admin")) {
+    throw new Error("No active panel administrator is available to provision servers.");
+  }
+  if (!users.some((user: any) => user.id === owner.id)) {
+    throw new Error("That Discord member must link an existing panel account first.");
+  }
+
+  const port = await getAvailablePort();
+  const suffix = Math.random().toString(36).slice(2, 7);
+  const safeOwner = String(owner.username || "user").toLowerCase().replace(/[^a-z0-9-]/g, "-").slice(0, 20);
+  const typeLabel = serverType === "nodejs" ? "node" : serverType;
+  const name = `${typeLabel}-${safeOwner}-${suffix}`;
+  const token = jwt.sign(
+    { id: admin.id, role: admin.role, passwordVersion: admin.passwordVersion || 0 },
+    JWT_SECRET,
+    { expiresIn: "60s" }
+  );
+
+  const { data } = await axios.post(`http://127.0.0.1:${PORT}/api/servers`, {
+    name,
+    ram: resources.ram,
+    disk: resources.disk,
+    cpu: Math.round(resources.cpu * 100),
+    port,
+    type: EGG_IDS[serverType],
+    eggId: EGG_IDS[serverType],
+    ownerId: owner.id,
+    discordFreeServer: markFreeServer,
+    enforceResourceLimits: true
+  }, {
+    headers: { Authorization: `Bearer ${token}` },
+    timeout: 0
+  });
+  return data;
+};
+
+const createFreeServer = async (discordId: string, serverType: ServerType) => {
+  if (!await isDiscordEnabled()) throw new Error("Discord server creation is disabled by the panel administrator.");
+  const owner = await getLinkedPanelUser(discordId);
+  if (!owner) throw new Error("Link your existing panel account first with /link. Generate a code from your panel account page.");
+
+  if (creationLocks.has(owner.id)) throw new Error("Your server request is already being processed.");
+  creationLocks.add(owner.id);
+  try {
+    const servers = await readJSON("servers.json") || [];
+    if (servers.some((server: any) => server.owner === owner.id && server.discordFreeServer)) {
+      throw new Error("You have already claimed your free server.");
+    }
+
+    const settings = await readJSON("settings.json") as DiscordSettings | null || {};
+    const preset = getPresets(settings)[serverType];
+    return await provisionPanelServer(owner, serverType, preset, true);
+  } finally {
+    creationLocks.delete(owner.id);
+  }
+};
+
+const createAdminServer = async (
+  actorDiscordId: string,
+  targetDiscordId: string,
+  serverType: ServerType,
+  resources: Preset
+) => {
+  if (!await isDiscordEnabled()) throw new Error("Discord server creation is disabled by the panel administrator.");
+  const actor = await getLinkedPanelUser(actorDiscordId);
+  if (!actor || (actor.role !== "admin" && actor.role !== "owner")) {
+    throw new Error("Only linked panel administrators can use this command.");
+  }
+  const target = await getLinkedPanelUser(targetDiscordId);
+  if (!target) throw new Error("That Discord member must link an existing panel account first.");
+  return provisionPanelServer(target, serverType, resources, false, actor);
+};
+
+const validResources = (resources: Preset) =>
+  Number.isFinite(resources.ram) && resources.ram >= 1 && resources.ram <= 128 &&
+  Number.isFinite(resources.disk) && resources.disk >= 1 && resources.disk <= 2048 &&
+  Number.isFinite(resources.cpu) && resources.cpu >= 0.1 && resources.cpu <= 64;
+
+const readAdminServerArgs = (args: string[]) => {
+  const match = args[0]?.match(/^<@!?(\d+)>$/);
+  const serverType = args[1] as ServerType;
+  const resources = {
+    ram: Number(args[2]),
+    disk: Number(args[3]),
+    cpu: Number(args[4])
+  };
+  if (!match || !["minecraft", "nodejs", "python"].includes(serverType) || !validResources(resources)) {
+    throw new Error("Usage: !screate @member <minecraft|nodejs|python> <ram GB> <disk GB> <cpu cores>");
+  }
+  return { targetDiscordId: match[1], serverType, resources };
+};
+
+const serverTypeOption = (builder: SlashCommandOptionsOnlyBuilder) => builder.addStringOption(option =>
+  option.setName("type")
+    .setDescription("Server type")
+    .setRequired(true)
+    .addChoices(
+      { name: "Minecraft (Paper)", value: "minecraft" },
+      { name: "Node.js", value: "nodejs" },
+      { name: "Python", value: "python" }
+    )
+);
+
+const replyWithError = async (interaction: ChatInputCommandInteraction, error: unknown) => {
+  const message = error instanceof Error ? error.message : "The request failed.";
+  if (interaction.deferred || interaction.replied) {
+    await interaction.editReply(message);
+  } else {
+    await interaction.reply({ content: message, ephemeral: true });
+  }
+};
+
+const handleInteraction = async (interaction: ChatInputCommandInteraction) => {
+  try {
+    if (interaction.commandName === "link") {
+      if (!interaction.inGuild()) {
+        await interaction.reply({ content: LINK_INSTRUCTIONS, ephemeral: true });
+        return;
+      }
+      try {
+        const result = await startAccountLink(interaction.user);
+        const message = result.linked
+          ? "This Discord account is already linked to a panel account. Unlink it from that panel account before linking again."
+          : "I sent the secure linking instructions to your DMs.";
+        await interaction.reply({ content: message, ephemeral: true });
+      } catch (error) {
+        console.warn("[Discord] Unable to DM account-link instructions:", error);
+        await interaction.reply({
+          content: "I could not DM you. Enable direct messages from server members, then run /link again.",
+          ephemeral: true
+        });
+      }
+      return;
+    }
+
+    if (!interaction.inGuild()) {
+      await interaction.reply({ content: "Use this command in a Discord server.", ephemeral: true });
+      return;
+    }
+
+    if (interaction.commandName === "free-server") {
+      await interaction.deferReply({ ephemeral: true });
+      const type = interaction.options.getString("type", true) as ServerType;
+      const server = await createFreeServer(interaction.user.id, type);
+      await interaction.editReply(`Your ${type} server **${server.name}** is ready. Server ID: \`${server.id}\`.`);
+      return;
+    }
+
+    if (interaction.commandName === "screate") {
+      await interaction.deferReply({ ephemeral: true });
+      const target = interaction.options.getUser("member", true);
+      const type = interaction.options.getString("type", true) as ServerType;
+      const resources = {
+        ram: interaction.options.getNumber("ram", true),
+        disk: interaction.options.getNumber("disk", true),
+        cpu: interaction.options.getNumber("cpu", true)
+      };
+      if (!validResources(resources)) throw new Error("RAM must be 1-128 GB, disk 1-2048 GB, and CPU 0.1-64 cores.");
+      const server = await createAdminServer(interaction.user.id, target.id, type, resources);
+      await interaction.editReply(`Created **${server.name}** for <@${target.id}>. Server ID: \`${server.id}\`.`);
+    }
+  } catch (error) {
+    await replyWithError(interaction, error);
+  }
+};
+
+const handleMessage = async (message: Message) => {
+  if (message.author.bot) return;
+  const [command, ...args] = message.content.trim().split(/\s+/);
+  if (!message.guild) {
+    if (command === "!link") {
+      try {
+        if (!args[0]) {
+          if (await getLinkedPanelUser(message.author.id)) {
+            await message.reply("This Discord account is already linked. Unlink it from your panel account before linking again.");
+            return;
+          }
+          await message.reply(LINK_INSTRUCTIONS);
+          return;
+        }
+        const username = await redeemDiscordLinkCode(message.author.id, args[0] || "");
+        await message.reply(`Discord is now linked to panel account **${username}**.`);
+      } catch (error) {
+        await message.reply(error instanceof Error ? error.message : "The request failed.");
+      }
+    }
+    return;
+  }
+  if (!message.content.startsWith("!")) return;
+
+  try {
+    if (command === "!link") {
+      try {
+        const result = await startAccountLink(message.author);
+        await message.reply(result.linked
+          ? "This Discord account is already linked. Unlink it from your panel account before linking again."
+          : "I sent the secure linking instructions to your DMs.");
+      } catch (error) {
+        console.warn("[Discord] Unable to DM account-link instructions:", error);
+        await message.reply("I could not DM you. Enable direct messages from server members, then run !link again.");
+      }
+    } else if (command === "!screate") {
+      const { targetDiscordId, serverType, resources } = readAdminServerArgs(args);
+      const server = await createAdminServer(message.author.id, targetDiscordId, serverType, resources);
+      await message.reply(`Created **${server.name}** for <@${targetDiscordId}>. Server ID: \`${server.id}\`.`);
+    }
+  } catch (error) {
+    await message.reply(error instanceof Error ? error.message : "The request failed.");
+  }
+};
+
+const slashCommands = [
+  new SlashCommandBuilder()
+    .setName("link")
+    .setDescription("Get private instructions for linking your panel account"),
+  serverTypeOption(new SlashCommandBuilder().setName("free-server").setDescription("Claim your one free server")),
+  serverTypeOption(new SlashCommandBuilder()
+    .setName("screate")
+    .setDescription("Create a server for a linked panel user")
+    .addUserOption(option => option.setName("member").setDescription("Discord member who owns the server").setRequired(true))
+  )
+    .addNumberOption(option => option.setName("ram").setDescription("RAM in GB").setMinValue(1).setMaxValue(128).setRequired(true))
+    .addNumberOption(option => option.setName("disk").setDescription("Disk allocation in GB").setMinValue(1).setMaxValue(2048).setRequired(true))
+    .addNumberOption(option => option.setName("cpu").setDescription("CPU cores").setMinValue(0.1).setMaxValue(64).setRequired(true))
+].map(command => command.toJSON());
+
+export const refreshDiscordBot = async () => {
+  const shouldRun = await isDiscordEnabled();
+  if (!shouldRun) {
+    if (discordClient) {
+      await discordClient.destroy();
+      discordClient = null;
+    }
+    return;
+  }
+  if (discordClient || discordStarting) return;
+
+  const isDevPanel = (process.env.PANEL_TYPE === "dev" || process.env.PORT === "3000") && !process.env.FORCE_MAIN_PANEL;
+  if (isDevPanel) return;
+
+  discordStarting = true;
+  const client = new Client({
+    intents: [
+      GatewayIntentBits.Guilds,
+      GatewayIntentBits.GuildMessages,
+      GatewayIntentBits.DirectMessages,
+      GatewayIntentBits.MessageContent
+    ],
+    partials: [Partials.Channel]
+  });
+  discordClient = client;
+  client.on(Events.InteractionCreate, interaction => {
+    if (interaction.isChatInputCommand()) void handleInteraction(interaction);
+  });
+  client.on(Events.MessageCreate, message => void handleMessage(message));
+  client.once(Events.ClientReady, async readyClient => {
+    try {
+      await readyClient.application.commands.set(slashCommands);
+      console.log(`[Discord] Bot connected as ${readyClient.user.tag}; slash commands registered.`);
+    } catch (error) {
+      console.error("[Discord] Connected, but slash-command registration failed:", error);
+    }
+  });
+  client.once(Events.Error, error => console.error("[Discord] Client error:", error));
+
+  try {
+    await client.login(process.env.DISCORD_BOT_TOKEN);
+  } catch (error) {
+    console.error("[Discord] Bot login failed. Check DISCORD_BOT_TOKEN and bot configuration:", error);
+    await client.destroy();
+    if (discordClient === client) discordClient = null;
+  } finally {
+    discordStarting = false;
+  }
+};

@@ -7,11 +7,12 @@ import { useAuth } from "../context/AuthContext";
 import { useSettings } from "../context/SettingsContext";
 import PageHeader from "../components/PageHeader";
 import { motion } from "framer-motion";
-import { Check, Shield, User, Trash2, Layout, Upload, RefreshCw, Key, CheckCircle2, AlertCircle, Globe, Sparkles, ExternalLink, Cpu, Image, Settings, ArrowLeft, Menu, X, Lock, Save } from "lucide-react";
+import { Check, Shield, User, Trash2, Layout, Upload, RefreshCw, Key, CheckCircle2, AlertCircle, Globe, Sparkles, ExternalLink, Cpu, Image, Settings, ArrowLeft, Menu, X, Lock, Save, Bot } from "lucide-react";
 import { Link } from "react-router-dom";
 import { ImageCropper } from "../components/ImageCropper";
 import { LoadingOverlay } from "../components/LoadingOverlay";
 import { initializeApp, deleteApp, getApps } from "firebase/app";
+import DiscordBotSettings from "../components/DiscordBotSettings";
 
 
 
@@ -22,6 +23,7 @@ export default function AdminSettingsPage(): React.ReactElement {
   const adminTabs = [
     { id: "branding", label: "Branding", icon: <Layout size={20} /> },
     { id: "features", label: "Features", icon: <Settings size={20} /> },
+    { id: "discord", label: "Discord Bot", icon: <Bot size={20} /> },
     { id: "allocation", label: "Allocation", icon: <Globe size={20} /> },
     { id: "runtime", label: "Runtime", icon: <Cpu size={20} /> },
     { id: "appearance", label: "Appearance", icon: <Image size={20} /> },
@@ -808,6 +810,8 @@ export default function AdminSettingsPage(): React.ReactElement {
                     </section>
 
         
+
+<DiscordBotSettings />
 
 <section id="allocation" className="scroll-mt-24 bg-card border border-border-subtle rounded-2xl p-6 md:p-8 shadow-xl relative overflow-hidden">
   <div className="flex items-center justify-between mb-6 relative z-10">
