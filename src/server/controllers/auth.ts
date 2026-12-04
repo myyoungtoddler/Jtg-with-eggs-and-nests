@@ -113,14 +113,14 @@ export const login = async (req: Request, res: Response) => {
   const user = users.find((u: any) => u.username === username);
 
   if (!user) {
-    res.status(401).json({ error: "Invalid credentials" });
+    res.status(401).json({ error: "The username or password is incorrect." });
     return;
   }
 
   const isMatch = await bcrypt.compare(password, user.password);
 
   if (!isMatch) {
-    res.status(401).json({ error: "Invalid credentials" });
+    res.status(401).json({ error: "The username or password is incorrect." });
     return;
   }
 

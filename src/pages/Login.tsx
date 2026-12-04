@@ -113,7 +113,15 @@ export default function Login() {
       login(res.data.token, res.data.user);
       navigate("/");
     } catch (err: any) {
-      setError(err.response?.data?.error || "Login failed");
+      if (err.response?.status === 401) {
+        setError("The username or password is incorrect. Check your details and try again.");
+      } else if (err.response?.data?.error) {
+        setError(err.response.data.error);
+      } else if (err.request) {
+        setError("Could not reach the panel. Check your internet connection and try again.");
+      } else {
+        setError(err.message || "We couldn't complete the login. Please try again.");
+      }
     } finally {
       setIsLoading(false);
     }
