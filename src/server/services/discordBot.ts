@@ -210,19 +210,43 @@ const getOwnedServers = async (panelUserId: string) => {
   return servers.filter((server: any) => server.owner === panelUserId);
 };
 
+const getPanelRequestError = (error: unknown, endpoint: string) => {
+  if (!axios.isAxiosError(error)) {
+    return error instanceof Error ? error.message : "The panel request failed.";
+  }
+  const status = error.response?.status;
+  const body = error.response?.data;
+  const detail = typeof body === "string"
+    ? body.trimStart().startsWith("<") ? "" : body
+    : body && typeof body === "object"
+      ? String(body.error || body.message || "")
+      : "";
+  const safeDetail = detail.replace(/[\r\n]+/g, " ").slice(0, 500);
+  if (status) {
+    return `Panel ${endpoint} request failed (HTTP ${status})${safeDetail ? `: ${safeDetail}` : "."}`;
+  }
+  return `Could not reach the panel for ${endpoint}${error.message ? `: ${error.message}` : "."}`;
+};
+
 const requestAsPanelUser = async (panelUser: any, method: "POST" | "DELETE", endpoint: string) => {
   const token = jwt.sign(
     { id: panelUser.id, role: panelUser.role, passwordVersion: panelUser.passwordVersion || 0 },
     JWT_SECRET,
     { expiresIn: "60s" }
   );
-  const { data } = await axios.request({
-    method,
-    url: `http://127.0.0.1:${PORT}/api/servers/${endpoint.split("/").map(encodeURIComponent).join("/")}`,
-    headers: { Authorization: `Bearer ${token}` },
-    timeout: 0
-  });
-  return data;
+  try {
+    const { data } = await axios.request({
+      method,
+      url: `http://127.0.0.1:${PORT}/api/servers/${endpoint.split("/").map(encodeURIComponent).join("/")}`,
+      headers: { Authorization: `Bearer ${token}` },
+      timeout: 0
+    });
+    return data;
+  } catch (error) {
+    const message = getPanelRequestError(error, endpoint);
+    await recordDiscordBotLog("ERROR", message);
+    throw new Error(message);
+  }
 };
 
 const getOwnedServer = async (discordId: string, serverId: string) => {
