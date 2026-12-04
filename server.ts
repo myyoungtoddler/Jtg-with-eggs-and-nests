@@ -33,7 +33,7 @@ import { attachContainerSocket, getContainerLogs } from "./src/server/services/d
 import { panelEvents } from "./src/server/events.js";
 import { getLocalServerLogs } from "./src/server/services/local.js";
 import { hasServerPermission } from "./src/server/utils/serverAccess.js";
-import { refreshDiscordBot } from "./src/server/services/discordBot.js";
+import { refreshDiscordBot, startDiscordBotMonitor } from "./src/server/services/discordBot.js";
 
 panelEvents.on("log", (serverId: string, logData: string) => {
   io.to(`server_${serverId}`).emit("log", logData);
@@ -168,6 +168,7 @@ async function startServer() {
   httpServer.listen(PORT, "0.0.0.0", () => {
     console.log(`JTG Panel running on port ${PORT}`);
     void refreshDiscordBot();
+    startDiscordBotMonitor();
   });
 }
 

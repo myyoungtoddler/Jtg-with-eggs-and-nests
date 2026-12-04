@@ -11,7 +11,13 @@ import util from "util";
 const execPromise = util.promisify(exec);
 import { readJSON, writeJSON } from "../services/db.js";
 import bcrypt from "bcryptjs";
-import { DEFAULT_DISCORD_PRESETS, refreshDiscordBot } from "../services/discordBot.js";
+import {
+  DEFAULT_DISCORD_PRESETS,
+  getDiscordBotLogs,
+  isDiscordTokenConfigured,
+  recordDiscordBotLog,
+  refreshDiscordBot
+} from "../services/discordBot.js";
 
 const router = express.Router();
 
@@ -334,7 +340,7 @@ router.get("/discord-bot", async (req, res) => {
   const user = (req as any).user;
   if (user.role !== "admin" && user.role !== "owner") return res.status(403).json({ error: "Forbidden" });
   const settings = await readJSON("settings.json") || {};
-  const configured = Boolean(process.env.DISCORD_BOT_TOKEN);
+  const configured = await isDiscordTokenConfigured();
   res.json({
     configured,
     enabled: configured && settings.discordBotEnabled !== false,
@@ -345,26 +351,21 @@ router.get("/discord-bot", async (req, res) => {
   });
 });
 
-const saveDiscordBotToken = async (token: string) => {
-  const envPath = path.join(process.cwd(), ".env");
-  let contents = "";
-  try {
-    contents = await fs.readFile(envPath, "utf8");
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-  }
+router.get("/discord-bot/logs", async (req, res) => {
+  const user = (req as any).user;
+  if (user.role !== "admin" && user.role !== "owner") return res.status(403).json({ error: "Forbidden" });
+  res.json({ logs: await getDiscordBotLogs() });
+});
 
-  const newline = contents.includes("\r\n") ? "\r\n" : "\n";
-  const hadTrailingNewline = contents.endsWith("\n");
-  const lines = contents.split(/\r?\n/).filter(line => !/^DISCORD_BOT_TOKEN\s*=/.test(line));
-  if (lines.at(-1) === "") lines.pop();
-  lines.push(`DISCORD_BOT_TOKEN=${JSON.stringify(token)}`);
-  const updated = lines.join(newline) + (hadTrailingNewline ? newline : "");
-  const tempPath = `${envPath}.${process.pid}.${crypto.randomUUID()}.tmp`;
-  await fs.writeFile(tempPath, updated, { encoding: "utf8", mode: 0o600, flag: "wx" });
+const saveDiscordBotToken = async (token: string) => {
+  const dataDirectory = path.join(process.cwd(), ".data");
+  const tokenPath = path.join(dataDirectory, "discord-bot-token");
+  const tempPath = `${tokenPath}.${process.pid}.${crypto.randomUUID()}.tmp`;
+  await fs.ensureDir(dataDirectory);
+  await fs.writeFile(tempPath, `${token}\n`, { encoding: "utf8", mode: 0o600, flag: "wx" });
   try {
     await fs.chmod(tempPath, 0o600);
-    await fs.rename(tempPath, envPath);
+    await fs.rename(tempPath, tokenPath);
   } catch (error) {
     await fs.remove(tempPath);
     throw error;
@@ -376,6 +377,7 @@ router.put("/discord-bot", async (req, res) => {
   if (user.role !== "admin" && user.role !== "owner") return res.status(403).json({ error: "Forbidden" });
   const submittedToken = typeof req.body.token === "string" ? req.body.token.trim() : "";
   if (submittedToken && (submittedToken.length > 512 || /\s/.test(submittedToken))) {
+    await recordDiscordBotLog("ERROR", "Token update rejected because the token format is invalid.");
     return res.status(400).json({ error: "Discord bot token format is invalid." });
   }
   if (submittedToken) {
@@ -385,18 +387,20 @@ router.put("/discord-bot", async (req, res) => {
         timeout: 10000
       });
       if (!data?.id || !data?.bot) {
+        await recordDiscordBotLog("ERROR", "Token update rejected because the Discord account is not a bot.");
         return res.status(400).json({ error: "That Discord token does not belong to a bot account." });
       }
     } catch (error) {
       if (axios.isAxiosError(error) && error.response?.status === 401) {
+        await recordDiscordBotLog("ERROR", "Discord rejected the submitted bot token.");
         return res.status(400).json({ error: "Discord rejected that bot token. Check it and try again." });
       }
-      console.error("[Discord] Token validation request failed:", axios.isAxiosError(error) ? error.message : error);
+      await recordDiscordBotLog("ERROR", `Token validation request failed: ${axios.isAxiosError(error) ? error.message : String(error)}`);
       return res.status(502).json({ error: "Could not validate the token with Discord. Try again later." });
     }
   }
 
-  const configured = Boolean(submittedToken || process.env.DISCORD_BOT_TOKEN);
+  const configured = Boolean(submittedToken) || await isDiscordTokenConfigured();
   if (req.body.enabled === true && !configured) {
     return res.status(400).json({ error: "Enter a valid Discord bot token before enabling the bot." });
   }
@@ -424,18 +428,31 @@ router.put("/discord-bot", async (req, res) => {
     try {
       await saveDiscordBotToken(submittedToken);
     } catch (error) {
-      console.error("[Discord] Could not securely save the bot token:", error);
+      await recordDiscordBotLog("ERROR", `Could not securely save the bot token: ${error instanceof Error ? error.message : String(error)}`);
       return res.status(500).json({ error: "Could not securely save the Discord bot token." });
     }
     process.env.DISCORD_BOT_TOKEN = submittedToken;
+    await recordDiscordBotLog("INFO", "Bot token validated and saved.");
   }
 
   const settings = await readJSON("settings.json") || {};
-  settings.discordBotEnabled = Boolean(req.body.enabled) && configured;
+  settings.discordBotEnabled = (Boolean(req.body.enabled) || Boolean(submittedToken)) && configured;
   settings.discordServerPresets = normalized;
   await writeJSON("settings.json", settings);
-  await refreshDiscordBot(Boolean(submittedToken));
-  res.json({ success: true, configured, enabled: settings.discordBotEnabled, presets: normalized });
+  const isDevPanel = (process.env.PANEL_TYPE === "dev" || process.env.PORT === "3000") && !process.env.FORCE_MAIN_PANEL;
+  const connectionPending = isDevPanel && settings.discordBotEnabled;
+  const botStatus = isDevPanel
+    ? { connected: false, error: "Token saved. The Main Panel will connect the bot shortly." }
+    : await refreshDiscordBot(Boolean(submittedToken));
+  res.json({
+    success: true,
+    configured,
+    enabled: settings.discordBotEnabled,
+    connected: botStatus.connected,
+    connectionPending,
+    connectionError: botStatus.error,
+    presets: normalized
+  });
 });
 
 router.post("/update", async (req, res) => {

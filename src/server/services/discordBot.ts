@@ -1,5 +1,7 @@
 import axios from "axios";
 import crypto from "crypto";
+import fs from "fs-extra";
+import path from "path";
 import {
   Client,
   Events,
@@ -43,6 +45,57 @@ let discordClient: Client | null = null;
 let discordStarting = false;
 let redeemingLinkCode = false;
 let discordGeneration = 0;
+let activeDiscordToken = "";
+let connectingDiscordToken = "";
+let discordMonitor: NodeJS.Timeout | null = null;
+const discordTokenPath = path.join(process.cwd(), ".data", "discord-bot-token");
+const discordLogPath = path.join(process.cwd(), ".data", "discord-bot.log");
+let discordLogQueue = Promise.resolve();
+
+type DiscordBotStatus = { connected: boolean; error?: string };
+type DiscordLogLevel = "INFO" | "WARN" | "ERROR";
+
+const redactDiscordToken = (message: string) =>
+  [process.env.DISCORD_BOT_TOKEN, activeDiscordToken, connectingDiscordToken]
+    .filter((token): token is string => Boolean(token))
+    .reduce((safeMessage, token) => safeMessage.split(token).join("[redacted]"), message);
+
+export const recordDiscordBotLog = (level: DiscordLogLevel, message: string) => {
+  const line = `${new Date().toISOString()} [${level}] ${redactDiscordToken(message).replace(/[\r\n]+/g, " ")}`;
+  if (level === "ERROR") console.error(`[Discord] ${line}`);
+  else if (level === "WARN") console.warn(`[Discord] ${line}`);
+  else console.log(`[Discord] ${line}`);
+
+  discordLogQueue = discordLogQueue.then(async () => {
+    await fs.ensureDir(path.dirname(discordLogPath));
+    try {
+      const stat = await fs.stat(discordLogPath);
+      if (stat.size > 512 * 1024) {
+        const content = await fs.readFile(discordLogPath, "utf8");
+        const tail = content.slice(-256 * 1024);
+        const firstNewline = tail.indexOf("\n");
+        await fs.writeFile(discordLogPath, firstNewline >= 0 ? tail.slice(firstNewline + 1) : tail, { mode: 0o600 });
+      }
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    }
+    await fs.appendFile(discordLogPath, `${line}\n`, { mode: 0o600 });
+    await fs.chmod(discordLogPath, 0o600);
+  }).catch(error => {
+    console.error("[Discord] Could not write bot log:", error);
+  });
+  return discordLogQueue;
+};
+
+export const getDiscordBotLogs = async (limit = 150) => {
+  try {
+    const content = await fs.readFile(discordLogPath, "utf8");
+    return content.split(/\r?\n/).filter(Boolean).slice(-limit);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
+    throw error;
+  }
+};
 
 const getPresets = (settings: DiscordSettings): Record<PresetType, Preset> => {
   const saved = settings.discordServerPresets || {};
@@ -115,10 +168,22 @@ const resolveServerChoice = async (value: string): Promise<ServerChoice> => {
 };
 
 const isDiscordEnabled = async () => {
-  if (!process.env.DISCORD_BOT_TOKEN) return false;
+  if (!await getDiscordToken()) return false;
   const settings = await readJSON("settings.json") as DiscordSettings | null;
   return settings?.discordBotEnabled !== false;
 };
+
+const getDiscordToken = async () => {
+  try {
+    const storedToken = (await fs.readFile(discordTokenPath, "utf8")).trim();
+    if (storedToken) return storedToken;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+  }
+  return process.env.DISCORD_BOT_TOKEN || "";
+};
+
+export const isDiscordTokenConfigured = async () => Boolean(await getDiscordToken());
 
 const getLinkedPanelUser = async (discordId: string) => {
   const users = await readJSON("users.json") || [];
@@ -431,27 +496,30 @@ export const refreshDiscordCommands = async () => {
   await discordClient.application.commands.set(await buildSlashCommands());
 };
 
-export const refreshDiscordBot = async (restart = false) => {
-  const generation = restart ? ++discordGeneration : discordGeneration;
+export const refreshDiscordBot = async (restart = false): Promise<DiscordBotStatus> => {
+  const token = await getDiscordToken();
   const shouldRun = await isDiscordEnabled();
   if (!shouldRun) {
     if (discordClient) {
       await discordClient.destroy();
       discordClient = null;
     }
-    return;
+    activeDiscordToken = "";
+    return { connected: false };
   }
+  if (!restart && discordClient?.isReady() && activeDiscordToken !== token) restart = true;
+  const generation = restart ? ++discordGeneration : discordGeneration;
   if (restart && discordClient) {
     await discordClient.destroy();
     discordClient = null;
   }
-  if (discordClient || discordStarting) return;
+  if (discordClient?.isReady()) return { connected: true };
+  if (discordStarting) return { connected: false, error: "Bot connection is already in progress. Try again shortly." };
 
   const isDevPanel = (process.env.PANEL_TYPE === "dev" || process.env.PORT === "3000") && !process.env.FORCE_MAIN_PANEL;
-  if (isDevPanel) return;
+  if (isDevPanel) return { connected: false, error: "The Discord bot only connects from the Main Panel process." };
 
   discordStarting = true;
-  const token = process.env.DISCORD_BOT_TOKEN;
   const client = new Client({
     intents: [
       GatewayIntentBits.Guilds,
@@ -469,25 +537,62 @@ export const refreshDiscordBot = async (restart = false) => {
   client.once(Events.ClientReady, async readyClient => {
     try {
       await refreshDiscordCommands();
-      console.log(`[Discord] Bot connected as ${readyClient.user.tag}; slash commands registered.`);
+      void recordDiscordBotLog("INFO", `Connected as ${readyClient.user.tag}; slash commands registered.`);
     } catch (error) {
-      console.error("[Discord] Connected, but slash-command registration failed:", error);
+      void recordDiscordBotLog("ERROR", `Connected, but slash-command registration failed: ${error instanceof Error ? error.message : String(error)}`);
     }
   });
-  client.once(Events.Error, error => console.error("[Discord] Client error:", error));
+  client.once(Events.Error, error => {
+    void recordDiscordBotLog("ERROR", `Discord client error: ${error.message}`);
+  });
+
+  connectingDiscordToken = token;
+  let clearReadyTimeout = () => {};
+  const readyPromise = new Promise<boolean>(resolve => {
+    const timeout = setTimeout(() => resolve(false), 20000);
+    timeout.unref();
+    clearReadyTimeout = () => clearTimeout(timeout);
+    client.once(Events.ClientReady, () => {
+      clearReadyTimeout();
+      resolve(true);
+    });
+  });
 
   try {
     await client.login(token);
+    const connected = client.isReady() || await readyPromise;
+    if (!connected) throw new Error("Discord gateway connection timed out. Check the bot's network access and enabled intents.");
     if (generation !== discordGeneration) {
       await client.destroy();
       if (discordClient === client) discordClient = null;
+      return { connected: false, error: "The bot token changed while connecting. Try saving again." };
     }
+    activeDiscordToken = token;
+    return { connected: true };
   } catch (error) {
-    console.error("[Discord] Bot login failed. Check DISCORD_BOT_TOKEN and bot configuration:", error);
+    clearReadyTimeout();
+    const message = error instanceof Error ? error.message : "Unknown Discord connection error.";
+    const safeMessage = token ? message.split(token).join("[redacted]") : message;
+    await recordDiscordBotLog("ERROR", `Bot connection failed: ${safeMessage}`);
     await client.destroy();
     if (discordClient === client) discordClient = null;
+    activeDiscordToken = "";
+    return { connected: false, error: safeMessage };
   } finally {
     discordStarting = false;
+    connectingDiscordToken = "";
   }
-  if (generation !== discordGeneration) await refreshDiscordBot();
+};
+
+export const startDiscordBotMonitor = () => {
+  const isDevPanel = (process.env.PANEL_TYPE === "dev" || process.env.PORT === "3000") && !process.env.FORCE_MAIN_PANEL;
+  if (isDevPanel || discordMonitor) return;
+  discordMonitor = setInterval(() => {
+    void refreshDiscordBot().then(status => {
+      if (status.error) void recordDiscordBotLog("WARN", `Bot monitor: ${status.error}`);
+    }).catch(error => {
+      void recordDiscordBotLog("ERROR", `Bot monitor failed: ${error instanceof Error ? error.message : String(error)}`);
+    });
+  }, 10000);
+  discordMonitor.unref();
 };

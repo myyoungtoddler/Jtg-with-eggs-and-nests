@@ -22,6 +22,8 @@ export default function DiscordBotSettings() {
   const [enabled, setEnabled] = useState(false);
   const [token, setToken] = useState("");
   const [presets, setPresets] = useState<Presets>(initialPresets);
+  const [logs, setLogs] = useState<string[]>([]);
+  const [logsError, setLogsError] = useState("");
   const [isSaving, setIsSaving] = useState(false);
   const [status, setStatus] = useState<{ text: string; error: boolean } | null>(null);
 
@@ -35,6 +37,28 @@ export default function DiscordBotSettings() {
       .catch((error) => {
         setStatus({ text: error.response?.data?.error || "Could not load Discord bot settings.", error: true });
       });
+  }, []);
+
+  useEffect(() => {
+    let active = true;
+    const loadLogs = async () => {
+      try {
+        const { data } = await axios.get("/api/system/discord-bot/logs");
+        if (active) {
+          setLogs(Array.isArray(data.logs) ? data.logs : []);
+          setLogsError("");
+        }
+      } catch (error: any) {
+        if (active) setLogsError(error.response?.data?.error || "Could not load Discord bot logs.");
+      }
+    };
+
+    void loadLogs();
+    const interval = window.setInterval(() => void loadLogs(), 5000);
+    return () => {
+      active = false;
+      window.clearInterval(interval);
+    };
   }, []);
 
   const updatePreset = (type: keyof Presets, field: keyof Preset, value: number) => {
@@ -53,7 +77,14 @@ export default function DiscordBotSettings() {
       setConfigured(Boolean(data.configured));
       setEnabled(Boolean(data.enabled));
       setToken("");
-      setStatus({ text: token ? "Discord bot token updated and bot settings saved." : "Discord bot settings saved.", error: false });
+      setStatus({
+        text: data.connected
+          ? token ? "Discord bot connected with the updated token." : "Discord bot settings saved; bot connected."
+          : data.connectionPending
+            ? data.connectionError
+            : data.connectionError || "Discord bot settings saved; the bot is disabled.",
+        error: Boolean(data.enabled && !data.connected && !data.connectionPending)
+      });
     } catch (error: any) {
       setStatus({ text: error.response?.data?.error || "Could not save Discord bot settings.", error: true });
     } finally {
@@ -83,7 +114,11 @@ export default function DiscordBotSettings() {
             type="password"
             autoComplete="new-password"
             value={token}
-            onChange={event => setToken(event.target.value)}
+            onChange={event => {
+              const nextToken = event.target.value;
+              setToken(nextToken);
+              if (nextToken.trim()) setEnabled(true);
+            }}
             placeholder={configured ? "Leave blank to keep the current token" : "Enter Discord bot token"}
             className="mt-1 w-full rounded-lg border border-border bg-background px-3 py-2 text-foreground"
           />
@@ -129,6 +164,23 @@ export default function DiscordBotSettings() {
         <p className="text-xs text-muted-foreground">
           RAM and CPU limits are enforced when the panel uses Docker. Disk is the panel allocation value; physical disk quotas depend on host storage support.
         </p>
+
+        <div className="rounded-xl border border-border-subtle bg-muted/40 p-4">
+          <div className="mb-3 flex items-center justify-between gap-3">
+            <div>
+              <h3 className="font-semibold text-foreground">Discord bot logs</h3>
+              <p className="text-xs text-muted-foreground">Recent activity and errors; refreshes automatically.</p>
+            </div>
+            <span className="text-xs text-muted-foreground">{logs.length} entries</span>
+          </div>
+          {logsError ? (
+            <p className="text-sm text-red-400">{logsError}</p>
+          ) : (
+            <pre className="max-h-72 overflow-auto whitespace-pre-wrap break-words rounded-lg bg-background p-3 font-mono text-xs text-muted-foreground">
+              {logs.length ? logs.join("\n") : "No Discord bot activity logged yet."}
+            </pre>
+          )}
+        </div>
 
         {status && (
           <p className={`text-sm ${status.error ? "text-red-400" : "text-green-400"}`}>{status.text}</p>
