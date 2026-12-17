@@ -575,7 +575,7 @@ WORKDIR /app
 COPY package*.json ./
 RUN npm install --no-audit --no-fund --legacy-peer-deps
 COPY . .
-RUN if [ ! -f "dist/server.cjs" ] || [ ! -f "dist/index.html" ]; then NODE_OPTIONS="--max-old-space-size=2048" npm run build; fi
+RUN if [ ! -f "dist/server.mjs" ] || [ ! -f "dist/index.html" ]; then NODE_OPTIONS="--max-old-space-size=2048" npm run build; fi
 EXPOSE 6767 6868
 CMD ["npm", "start"]
 EOF2
@@ -747,8 +747,8 @@ build_application() {
     export NODE_OPTIONS="--max-old-space-size=2048"
     npm run build 2>&1
     local status=$?
-    if [ $status -ne 0 ] || [ ! -f "dist/server.cjs" ] || [ ! -f "dist/index.html" ]; then
-        echo "Build failed: dist/server.cjs or dist/index.html is missing."
+    if [ $status -ne 0 ] || [ ! -f "dist/server.mjs" ] || [ ! -f "dist/index.html" ]; then
+        echo "Build failed: dist/server.mjs or dist/index.html is missing."
         return 1
     fi
     return 0
@@ -773,7 +773,7 @@ start_panel_docker() {
     $DOCKER_CLI rm -f "$TARGET" > /dev/null 2>&1 || true
 
     # Pre-build on host if node/npm are present and dist is not yet built (saves container memory)
-    if [ ! -f "dist/server.cjs" ] || [ ! -f "dist/index.html" ]; then
+    if [ ! -f "dist/server.mjs" ] || [ ! -f "dist/index.html" ]; then
         if command -v npm &> /dev/null && [ -d "node_modules" ]; then
             NODE_OPTIONS="--max-old-space-size=2048" npm run build > /dev/null 2>&1 || true
         fi

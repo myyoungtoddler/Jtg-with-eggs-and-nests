@@ -591,8 +591,8 @@ fi
 # 11. Build Application
 build_app() {
     NODE_OPTIONS="--max-old-space-size=2048" npm run build
-    if [ ! -f "dist/server.cjs" ] || [ ! -f "dist/index.html" ]; then
-        echo "Build artifacts (dist/server.cjs or dist/index.html) missing after build."
+    if [ ! -f "dist/server.mjs" ] || [ ! -f "dist/index.html" ]; then
+        echo "Build artifacts (dist/server.mjs or dist/index.html) missing after build."
         return 1
     fi
     return 0
